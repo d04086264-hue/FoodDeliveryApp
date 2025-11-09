@@ -1,0 +1,4927 @@
+APIGAteWay
+
+package com.cts;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
+
+@SpringBootApplication
+@EnableDiscoveryClient
+public class ApiGatewayApplication {
+
+	public static void main(String[] args) {
+		SpringApplication.run(ApiGatewayApplication.class, args);
+	}
+
+}
+
+
+package com.cts.config;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.reactive.CorsWebFilter;
+import org.springframework.web.cors.reactive.UrlBasedCorsConfigurationSource;
+
+import java.util.Arrays;
+
+@Configuration
+public class CorsConfig {
+
+    @Bean
+    public CorsWebFilter corsWebFilter() {
+        CorsConfiguration corsConfig = new CorsConfiguration();
+        
+        corsConfig.setAllowedOrigins(Arrays.asList(
+            "http://localhost:5173",  
+            "http://localhost:3000",  
+            "http://localhost:5174"   
+        ));
+        
+        
+        corsConfig.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));           
+        corsConfig.setAllowedHeaders(Arrays.asList("*"));     
+        corsConfig.setAllowCredentials(true);
+        corsConfig.setMaxAge(3600L);
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", corsConfig);       
+        return new CorsWebFilter(source);
+    }
+}
+
+
+package com.cts.config;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ServerWebExchange;
+import org.springframework.web.server.WebFilter;
+import org.springframework.web.server.WebFilterChain;
+import reactor.core.publisher.Mono;
+
+import java.util.Collections;
+
+
+@Component
+public class JwtAuthenticationFilter implements WebFilter {
+
+    @Autowired
+    private JWTUtil jwtUtil;
+
+    @Override
+    public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
+        ServerHttpRequest request = exchange.getRequest();
+        String path = request.getPath().value();
+        
+        if (isPublicEndpoint(path)) {
+            return chain.filter(exchange);
+        }
+
+        String authHeader = request.getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+        
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            System.out.println("No Authorization header found for path: " + path);
+            return chain.filter(exchange);
+        }
+
+        try {
+           
+            String jwt = authHeader.substring(7);
+            
+            System.out.println("Validating JWT for path: " + path);
+  
+            if (jwtUtil.validateToken(jwt)) {
+              
+                String username = jwtUtil.extractUsername(jwt);
+                String role = jwtUtil.extractRole(jwt);
+                Long userId = jwtUtil.extractUserId(jwt);
+                
+                System.out.println("JWT Valid - User: " + username + ", Role: " + role + ", UserId: " + userId);               
+                UsernamePasswordAuthenticationToken authToken = new UsernamePasswordAuthenticationToken(
+                    username,
+                    null,
+                    Collections.singletonList(new SimpleGrantedAuthority("ROLE_" + role))
+                );
+
+                ServerHttpRequest modifiedRequest = request.mutate()
+                    .header("X-User-Email", username)
+                    .header("X-User-Id", String.valueOf(userId))
+                    .header("X-User-Role", role)
+                    .build();
+                
+                ServerWebExchange modifiedExchange = exchange.mutate()
+                    .request(modifiedRequest)
+                    .build();
+                
+                return chain.filter(modifiedExchange)
+                    .contextWrite(ReactiveSecurityContextHolder.withAuthentication(authToken));
+            } else {
+                System.err.println("JWT validation failed - invalid token");
+            }
+        } catch (Exception e) {
+            System.err.println("JWT Authentication failed: " + e.getMessage());
+            e.printStackTrace();
+        }
+        
+        return chain.filter(exchange);
+    }
+    
+    private boolean isPublicEndpoint(String path) {
+        return path.contains("/users/login") || 
+               path.contains("/users/signup") ||
+               path.contains("/swagger-ui") || 
+               path.contains("/v3/api-docs") ||
+               path.contains("/eureka");
+    }
+}
+
+
+
+package com.cts.config;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import javax.crypto.SecretKey;
+import java.util.Date;
+
+@Component
+public class JWTUtil {
+    
+    @Value("${SECRET_KEY}")
+    private String SECRET_KEY;
+
+    private SecretKey getSigningKey() {
+        return Keys.hmacShaKeyFor(SECRET_KEY.getBytes());
+    }
+
+    public String extractUsername(String token) {
+        return extractAllClaims(token).getSubject();
+    }
+    
+    public Long extractUserId(String token) {
+        return extractAllClaims(token).get("userId", Long.class);
+    }
+    
+    public String extractRole(String token) {
+        return extractAllClaims(token).get("role", String.class);
+    }
+
+    public Date extractExpiration(String token) {
+        return extractAllClaims(token).getExpiration();
+    }
+
+    private Claims extractAllClaims(String token) {
+        return Jwts.parser()
+                .verifyWith(getSigningKey())
+                .build()
+                .parseSignedClaims(token)
+                .getPayload();
+    }
+
+    private Boolean isTokenExpired(String token) {
+        return extractExpiration(token).before(new Date());
+    }
+
+    public Boolean validateToken(String token) {
+        try {
+            return !isTokenExpired(token);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}
+
+
+package com.cts.config;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.annotation.web.reactive.EnableWebFluxSecurity;
+import org.springframework.security.config.web.server.SecurityWebFiltersOrder;
+import org.springframework.security.config.web.server.ServerHttpSecurity;
+import org.springframework.security.web.server.SecurityWebFilterChain;
+
+
+@Configuration
+@EnableWebFluxSecurity
+public class SecurityConfig {
+
+    @Autowired
+    private JwtAuthenticationFilter jwtAuthenticationFilter;
+
+    @Bean
+    public SecurityWebFilterChain securityWebFilterChain(ServerHttpSecurity http) {
+        http
+            .csrf(csrf -> csrf.disable())
+            .httpBasic(httpBasic -> httpBasic.disable())
+            .formLogin(formLogin -> formLogin.disable())
+            .authorizeExchange(auth -> auth
+           
+                .pathMatchers(org.springframework.http.HttpMethod.OPTIONS, "/**").permitAll()
+ 
+                .pathMatchers("/app1/api/v1/users/login").permitAll()
+                .pathMatchers("/app1/api/v1/users/signup/**").permitAll()
+                .pathMatchers("/app1/swagger-ui/**", "/app1/v3/api-docs/**").permitAll()
+                .pathMatchers("/app2/swagger-ui/**", "/app2/v3/api-docs/**").permitAll()
+                .pathMatchers("/eureka/**").permitAll()
+                .pathMatchers("/actuator/**").permitAll()
+                
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/food").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/food/id").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/food/name").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/food/category").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/food/active").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/category").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/category/id").permitAll()
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/category/categoryName").permitAll()
+                
+             
+                .pathMatchers(org.springframework.http.HttpMethod.POST, "/app2/api/v1/food/register").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PUT, "/app2/api/v1/food/update/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PATCH, "/app2/api/v1/food/update/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.DELETE, "/app2/api/v1/food/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.POST, "/app2/api/v1/category/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PUT, "/app2/api/v1/category/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.DELETE, "/app2/api/v1/category/**").hasRole("ADMIN")
+                
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app1/api/v1/users").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app1/api/v1/users/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PUT, "/app1/api/v1/users/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.DELETE, "/app1/api/v1/users/**").hasRole("ADMIN")
+                
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/orders/all").authenticated()  
+                .pathMatchers(org.springframework.http.HttpMethod.PATCH, "/app2/api/v1/orders/status/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PUT, "/app2/api/v1/orders/status/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PATCH, "/app2/api/v1/orders/assign/**").hasRole("ADMIN")
+                .pathMatchers(org.springframework.http.HttpMethod.PUT, "/app2/api/v1/orders/assign/**").hasRole("ADMIN")
+                
+                .pathMatchers(org.springframework.http.HttpMethod.GET, "/app2/api/v1/orders/Deliverypartner/**").hasRole("DELIVERY_PARTNER")
+                .pathMatchers(org.springframework.http.HttpMethod.PATCH, "/app2/api/v1/orders/Deliverypartner/**").hasRole("DELIVERY_PARTNER")
+                .pathMatchers(org.springframework.http.HttpMethod.PUT, "/app2/api/v1/orders/Deliverypartner/**").hasRole("DELIVERY_PARTNER")
+                
+           
+                .pathMatchers("/app2/api/v1/cart/**").hasRole("CUSTOMER")
+                .pathMatchers("/app2/api/v1/orders/**").hasRole("CUSTOMER")
+                .pathMatchers("/app2/api/v1/feedback/**").hasRole("CUSTOMER")
+                
+          
+                .pathMatchers("/app2/api/v1/delivery/**").hasRole("DELIVERY_PARTNER")
+                
+             
+                .anyExchange().authenticated()
+            )
+            .addFilterAt(jwtAuthenticationFilter, SecurityWebFiltersOrder.AUTHENTICATION);
+
+        return http.build();
+    }
+}
+
+
+
+spring.application.name=Api-Gateway
+server.port=9093
+
+# Eureka Configuration
+eureka.instance.prefer-ip-address=true
+eureka.instance.instance-id=${spring.application.name}:${server.port}
+eureka.client.service-url.defaultZone=http://localhost:8761/eureka
+
+# Management Endpoints
+management.endpoints.web.exposure.include=*
+
+# JWT Secret Key (must match with AuthService and FoodService)
+SECRET_KEY=5367566B59703373367639792F423F4528482B4D6251655468576D5A71347437
+
+# Auth Service Route - Strips /app1 prefix before forwarding
+spring.cloud.gateway.server.webflux.routes[0].id=USERSERVICEAPP
+spring.cloud.gateway.server.webflux.routes[0].uri=lb://USERSERVICEAPP
+spring.cloud.gateway.server.webflux.routes[0].predicates[0]=Path=/app1/**
+spring.cloud.gateway.server.webflux.routes[0].filters[0]=StripPrefix=1
+
+# Food Service Route - Strips /app2 prefix before forwarding
+spring.cloud.gateway.server.webflux.routes[1].id=FOODSERVICEAPP
+spring.cloud.gateway.server.webflux.routes[1].uri=lb://FOODSERVICEAPP
+spring.cloud.gateway.server.webflux.routes[1].predicates[0]=Path=/app2/**
+spring.cloud.gateway.server.webflux.routes[1].filters[0]=StripPrefix=1
+
+
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>3.5.6</version>
+		<relativePath/> <!-- lookup parent from repository -->
+	</parent>
+	<groupId>com.cts</groupId>
+	<artifactId>ApiGateway</artifactId>
+	<version>0.0.1-SNAPSHOT</version>
+	<name>Api-Gateway</name>
+	<description>ApiGateway</description>
+	<url/>
+	<licenses>
+		<license/>
+	</licenses>
+	<developers>
+		<developer/>
+	</developers>
+	<scm>
+		<connection/>
+		<developerConnection/>
+		<tag/>
+		<url/>
+	</scm>
+	<properties>
+		<java.version>21</java.version>
+		<spring-cloud.version>2025.0.0</spring-cloud.version>
+	</properties>
+	<dependencies>
+		<dependency>
+			<groupId>org.springframework.cloud</groupId>
+			<artifactId>spring-cloud-starter-gateway-server-webflux</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.cloud</groupId>
+			<artifactId>spring-cloud-starter-netflix-eureka-client</artifactId>
+		</dependency>
+		
+		<!-- Spring Security for WebFlux -->
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-security</artifactId>
+		</dependency>
+		
+		<!-- JWT Dependencies -->
+		<dependency>
+			<groupId>io.jsonwebtoken</groupId>
+			<artifactId>jjwt-api</artifactId>
+			<version>0.12.6</version>
+		</dependency>
+		<dependency>
+			<groupId>io.jsonwebtoken</groupId>
+			<artifactId>jjwt-impl</artifactId>
+			<version>0.12.6</version>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>io.jsonwebtoken</groupId>
+			<artifactId>jjwt-jackson</artifactId>
+			<version>0.12.6</version>
+			<scope>runtime</scope>
+		</dependency>
+
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<dependency>
+			<groupId>io.projectreactor</groupId>
+			<artifactId>reactor-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+	</dependencies>
+	<dependencyManagement>
+		<dependencies>
+			<dependency>
+				<groupId>org.springframework.cloud</groupId>
+				<artifactId>spring-cloud-dependencies</artifactId>
+				<version>${spring-cloud.version}</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
+		</dependencies>
+	</dependencyManagement>
+
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+
+</project>
+
+
+----------------------------------------------------------------------------------------------------------------------------------------
+
+
+Eureka
+
+package com.cts;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.netflix.eureka.server.EnableEurekaServer;
+
+@EnableEurekaServer
+@SpringBootApplication
+public class Application {
+
+	public static void main(String[] args) {
+		SpringApplication.run(Application.class, args);
+	}
+
+}
+
+
+
+spring.application.name=28Eureka
+server.port=8761
+eureka.client.register-with-eureka=false
+eureka.client.fetch-registry=false
+
+
+
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>3.5.7</version>
+		<relativePath/> <!-- lookup parent from repository -->
+	</parent>
+	<groupId>com.cts</groupId>
+	<artifactId>28Eureka</artifactId>
+	<version>0.0.1-SNAPSHOT</version>
+	<name>28Eureka</name>
+	<description>28Eureka</description>
+	<url/>
+	<licenses>
+		<license/>
+	</licenses>
+	<developers>
+		<developer/>
+	</developers>
+	<scm>
+		<connection/>
+		<developerConnection/>
+		<tag/>
+		<url/>
+	</scm>
+	<properties>
+		<java.version>21</java.version>
+		<spring-cloud.version>2025.0.0</spring-cloud.version>
+	</properties>
+	<dependencies>
+		<dependency>
+			<groupId>org.springframework.cloud</groupId>
+			<artifactId>spring-cloud-starter-netflix-eureka-server</artifactId>
+		</dependency>
+
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-devtools</artifactId>
+			<scope>runtime</scope>
+			<optional>true</optional>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+	</dependencies>
+	<dependencyManagement>
+		<dependencies>
+			<dependency>
+				<groupId>org.springframework.cloud</groupId>
+				<artifactId>spring-cloud-dependencies</artifactId>
+				<version>${spring-cloud.version}</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
+		</dependencies>
+	</dependencyManagement>
+
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+
+</project>
+
+----------------------------------------------------------------------------------------------------------------------------------
+foodservice
+
+package com.cts;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
+import org.springframework.cloud.openfeign.EnableFeignClients;
+
+@SpringBootApplication
+@EnableDiscoveryClient
+@EnableFeignClients
+
+public class UserserviceappApplication {
+
+	public static void main(String[] args) {
+		SpringApplication.run(UserserviceappApplication.class, args);
+	}
+
+}
+
+
+package com.cts.client;
+
+import com.cts.dto.UserResponseDTO;
+import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
+
+import java.util.List;
+
+
+@FeignClient(name = "USERSERVICEAPP")
+public interface AuthServiceClient {
+    
+    @GetMapping("/api/v1/users/{id}")
+    ResponseEntity<UserResponseDTO> getUserById(@PathVariable("id") Long id);
+    
+    @GetMapping("/api/v1/users/email/{email}")
+    ResponseEntity<UserResponseDTO> getUserByEmail(@PathVariable("email") String email);
+    
+    @GetMapping("/api/v1/users")
+    ResponseEntity<List<UserResponseDTO>> getAllUsers(@RequestParam(value = "usertype", required = false) String usertype);
+    
+    @GetMapping("/api/v1/users/customers")
+    ResponseEntity<List<UserResponseDTO>> getActiveCustomers();
+    
+    @GetMapping("/api/v1/users/delivery-partners")
+    ResponseEntity<List<UserResponseDTO>> getActiveDeliveryPartners();
+    
+    @GetMapping("/api/v1/users/customers/search")
+    ResponseEntity<List<UserResponseDTO>> searchCustomersByName(@RequestParam("name") String name);
+    
+    @GetMapping("/api/v1/users/delivery-partners/search")
+    ResponseEntity<List<UserResponseDTO>> searchDeliveryPartnersByName(@RequestParam("name") String name);
+}
+
+
+package com.cts.config;
+
+import org.modelmapper.ModelMapper;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+@Configuration
+public class ApplicationConfigs {
+
+    @Bean
+    public ModelMapper modelMapper() { return new ModelMapper(); }
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+}
+
+
+package com.cts.config;
+
+import feign.RequestInterceptor;
+import feign.RequestTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+
+import jakarta.servlet.http.HttpServletRequest;
+
+
+@Component
+public class FeignRequestInterceptor implements RequestInterceptor {
+
+    private static final String HEADER_USER_EMAIL = "X-User-Email";
+    private static final String HEADER_USER_ID = "X-User-Id";
+    private static final String HEADER_USER_ROLE = "X-User-Role";
+
+    @Override
+    public void apply(RequestTemplate template) {
+        HttpServletRequest request = getCurrentHttpRequest();
+
+        if (request != null) {
+          
+            String userEmail = request.getHeader(HEADER_USER_EMAIL);
+            String userId = request.getHeader(HEADER_USER_ID);
+            String userRole = request.getHeader(HEADER_USER_ROLE);
+            
+            if (userEmail != null) {
+                template.header(HEADER_USER_EMAIL, userEmail);
+            }
+            if (userId != null) {
+                template.header(HEADER_USER_ID, userId);
+            }
+            if (userRole != null) {
+                template.header(HEADER_USER_ROLE, userRole);
+            }
+        }
+    }
+
+    private HttpServletRequest getCurrentHttpRequest() {
+        if (RequestContextHolder.getRequestAttributes() != null) {
+            return ((ServletRequestAttributes) RequestContextHolder.getRequestAttributes()).getRequest();
+        }
+        return null;
+    }
+}
+
+
+package com.cts.config;
+
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.util.Collections;
+
+
+@Component
+public class GatewayHeaderAuthenticationFilter extends OncePerRequestFilter {
+
+    private static final String HEADER_USER_EMAIL = "X-User-Email";
+    private static final String HEADER_USER_ROLE = "X-User-Role";
+   
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+            throws ServletException, IOException {
+       
+        String userEmail = request.getHeader(HEADER_USER_EMAIL);
+        String userRole = request.getHeader(HEADER_USER_ROLE);
+
+        if (userEmail != null && userRole != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+            UsernamePasswordAuthenticationToken authToken = new UsernamePasswordAuthenticationToken(
+                userEmail,
+                null, 
+                Collections.singletonList(new SimpleGrantedAuthority("ROLE_" + userRole))
+            );
+            
+       
+            authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+           
+            SecurityContextHolder.getContext().setAuthentication(authToken);
+        }
+
+        filterChain.doFilter(request, response);
+    }
+}
+
+
+
+package com.cts.config;
+
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.info.Info;
+import io.swagger.v3.oas.models.security.SecurityRequirement;
+import io.swagger.v3.oas.models.security.SecurityScheme;
+import io.swagger.v3.oas.models.Components;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class OpenAPIConfig {
+
+    @Bean
+    public OpenAPI customOpenAPI() {
+        return new OpenAPI()
+                .info(new Info().title("User Management API").version("1.0.0"))
+                .addSecurityItem(new SecurityRequirement().addList("bearerAuth"))
+                .components(new Components()
+                        .addSecuritySchemes("bearerAuth",
+                                new SecurityScheme()
+                                        .name("Authorization")
+                                        .type(SecurityScheme.Type.HTTP)
+                                        .scheme("bearer")
+                                        .bearerFormat("JWT")));
+    }
+}
+
+
+
+
+package com.cts.config;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+//import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+
+@Configuration
+//@EnableWebSecurity
+public class SecurityConfig {
+    
+    @Autowired
+    private GatewayHeaderAuthenticationFilter gatewayHeaderAuthenticationFilter;
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .csrf(csrf -> csrf.disable())
+                .cors(cors -> cors.configure(http))
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(request -> request
+                    
+                        .anyRequest().permitAll()
+                );
+
+        http.addFilterBefore(gatewayHeaderAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+}
+
+
+
+
+package com.cts.controller;
+
+import com.cts.dto.CartRequestDTO;
+import com.cts.dto.CartResponseDTO;
+import com.cts.exception.ResourceNotFoundException;
+import com.cts.service.CartService;
+import com.cts.service.UserService;
+import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/v1/cart")
+public class CartController {
+    
+    @Autowired
+    private CartService cartService;
+    
+    @Autowired
+    private UserService userService;
+    
+    @PostMapping("/add")
+    public ResponseEntity<CartResponseDTO> addToCart(
+            @Valid @RequestBody CartRequestDTO cartRequestDto,
+            Authentication authentication) {
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        CartResponseDTO response = cartService.addToCart(user.getId(), cartRequestDto);
+        return new ResponseEntity<>(response, HttpStatus.CREATED);
+    }
+    
+    @PatchMapping("/update/{foodId}")
+    public ResponseEntity<CartResponseDTO> updateQuantity(
+            @PathVariable int foodId,
+            @RequestParam int quantity,
+            Authentication authentication) {
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        CartResponseDTO response = cartService.updateQuantity(user.getId(), foodId, quantity);
+        return ResponseEntity.ok(response);
+    }
+    
+    @DeleteMapping("/remove/{foodId}")
+    public ResponseEntity<String> removeFromCart(
+            @PathVariable int foodId,
+            Authentication authentication) {
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        cartService.removeFromCart(user.getId(), foodId);
+        return ResponseEntity.ok("Item removed from cart successfully");
+    }
+    
+    @GetMapping
+    public ResponseEntity<List<CartResponseDTO>> getCartItems(Authentication authentication) {
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        List<CartResponseDTO> cartItems = cartService.getCartItems(user.getId());
+        return ResponseEntity.ok(cartItems);
+    }
+    
+    @DeleteMapping("/clear")
+    public ResponseEntity<String> clearCart(Authentication authentication) {
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        cartService.clearCart(user.getId());
+        return ResponseEntity.ok("Cart cleared successfully");
+    }
+    
+    @GetMapping("/summary")
+    public ResponseEntity<Map<String, Object>> getCartSummary(Authentication authentication) {
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        Map<String, Object> summary = cartService.getCartSummary(user.getId());
+        return ResponseEntity.ok(summary);
+    }
+}
+
+
+
+package com.cts.controller;
+
+import java.util.List;
+
+import com.cts.dto.CategoryRequestDTO;
+import com.cts.dto.CategoryResponseDTO;
+import io.swagger.v3.oas.annotations.Operation;
+import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import com.cts.entity.Category;
+import com.cts.service.CategoryService;
+
+@RestController
+@RequestMapping("/api/v1/category")
+public class CategoryController {
+
+
+    private CategoryService categoryService;
+
+    public CategoryController(CategoryService categoryService) {
+        this.categoryService = categoryService;
+    }
+
+    @PostMapping("/register")
+    @Operation( summary = "Adding a Category", description = "Adding a Category" )
+    public ResponseEntity<CategoryResponseDTO> addCategory(@Valid @RequestBody CategoryRequestDTO requestCategory) {
+        CategoryResponseDTO responseCategory = categoryService.addCategory(requestCategory);
+        return new ResponseEntity<>(responseCategory, HttpStatus.CREATED);
+    }
+
+    @GetMapping
+    @Operation( summary = "Getting all Category", description = "Getting all Category" )
+    public ResponseEntity<List<CategoryResponseDTO>> getAllCategories() {
+        List<CategoryResponseDTO> responseCategorieslist = categoryService.getAllCategories();
+        return new ResponseEntity<>(responseCategorieslist, HttpStatus.OK);
+    }
+
+    @GetMapping("/id")
+    @Operation( summary = "Getting Category by ID", description = "Getting Category by ID" )
+    public ResponseEntity<CategoryResponseDTO> getCategoryById(@RequestParam int id) {
+        CategoryResponseDTO responseCategory = categoryService.getCategoryById(id);
+        if (responseCategory != null) {
+            return new ResponseEntity<>(responseCategory, HttpStatus.OK);
+        }
+        return new ResponseEntity<>(HttpStatus.NOT_FOUND);
+    }
+
+    @GetMapping("/categoryname")
+    @Operation( summary = "Getting Category by Name", description = "Getting Category by Name" )
+    public ResponseEntity<CategoryResponseDTO> getCategoryByName(@RequestParam  String name) {
+        CategoryResponseDTO responseCategory = categoryService.getCategoryByName(name);
+        if (responseCategory != null) {
+            return new ResponseEntity<>(responseCategory, HttpStatus.OK);
+        }
+        return new ResponseEntity<>(HttpStatus.NOT_FOUND);
+    }
+    @PutMapping("/update")
+    @Operation( summary = "Updating a Category by id", description = "Updating a Category" )
+    public ResponseEntity<CategoryResponseDTO> updateCategoryById(@Valid @RequestParam int id , @RequestBody CategoryRequestDTO requestCategory) {
+        CategoryResponseDTO responseCategory = categoryService.updateCategory(id,requestCategory);
+        if (responseCategory != null) {
+            return new ResponseEntity<>(responseCategory, HttpStatus.OK);
+        }
+        return new ResponseEntity<>(HttpStatus.NOT_FOUND);
+    }
+}
+
+
+
+package com.cts.controller;
+
+import com.cts.dto.DeliveryPartnerFeedbackRequestDTO;
+import com.cts.dto.DeliveryPartnerFeedbackResponseDTO;
+import com.cts.dto.FoodFeedbackRequestDTO;
+import com.cts.dto.FoodFeedbackResponseDTO;
+import com.cts.dto.RatingResponseDTO;
+import com.cts.entity.Order;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import com.cts.service.FeedbackService;
+
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
+
+import java.util.List;
+
+@Tag(name = "Feedback Controller", description = "Operations related to feedback")
+@RestController
+@RequestMapping("/api/v1/feedback")
+public class FeedbackController {
+
+    @Autowired
+    private FeedbackService feedbackService;
+
+    @PostMapping("/food/{foodId}")
+    @Operation(summary = "Submit feedback for food", description = "Returns the saved feedback details.")
+    public ResponseEntity<?> submitFeedback(
+            @Valid @RequestBody FoodFeedbackRequestDTO foodFeedbackRequestDTO,
+            @PathVariable int foodId) {
+
+        Object response = feedbackService.submitFoodFeedback(foodFeedbackRequestDTO, foodId);
+        return new ResponseEntity<>(response, HttpStatus.CREATED);
+    }
+    
+    @PostMapping("/partner/{deliveryPartnerId}")
+    @Operation(summary = "Submit feedback for delivery partner", description = "Returns the saved feedback details.")
+    public ResponseEntity<?> submitFeedback(
+            @Valid @RequestBody DeliveryPartnerFeedbackRequestDTO deliveryPartnerFeedbackRequestDTO,
+            @PathVariable Long deliveryPartnerId) {
+
+        Object response = feedbackService.submitDeliveryPartnerFeedback(deliveryPartnerFeedbackRequestDTO, deliveryPartnerId);
+        return new ResponseEntity<>(response, HttpStatus.CREATED);
+    }
+
+   @GetMapping("/food/{foodId}")
+   @Operation(summary = "Get feedback by food ID", description = "Returns all feedback for a specific food item.")
+  public ResponseEntity<List<FoodFeedbackResponseDTO>> getFeedbackByFood(@PathVariable Integer foodId) {
+      List<FoodFeedbackResponseDTO> feedbacks = feedbackService.getFeedbackByFoodId(foodId);
+        return ResponseEntity.ok(feedbacks);
+    }
+
+ @GetMapping("/partner/{partnerId}")
+@Operation(summary = "Get feedback by partner ID", description = "Returns all feedback for a specific delivery partner.")
+ public ResponseEntity<List<DeliveryPartnerFeedbackResponseDTO>> getFeedbackByPartner(@PathVariable Long partnerId) {
+       List<DeliveryPartnerFeedbackResponseDTO> feedbacks = feedbackService.getFeedbackByDeliveryPartnerId(partnerId);
+   return ResponseEntity.ok(feedbacks);
+   }
+   
+   @GetMapping("/completed-orders")
+   @Operation(summary = "Get completed orders for feedback", description = "Returns all completed orders that the customer can provide feedback on.")
+   public ResponseEntity<List<Order>> getCompletedOrdersForFeedback() {
+       List<Order> completedOrders = feedbackService.getCompletedOrdersForFeedback();
+       return ResponseEntity.ok(completedOrders);
+   }
+   
+   @GetMapping("Rating/status/food")
+   @Operation(summary = "Get Whether rating is given or not", description = "Returns the true if rating is given.")
+   public ResponseEntity<RatingResponseDTO> isFoodRatingGiven(
+           @RequestParam int foodId, 
+           @RequestParam int orderId,
+           @RequestParam Long customerId) {
+       Boolean isGiven = feedbackService.isFoodRatingGiven(orderId, customerId, foodId);
+       RatingResponseDTO response = new RatingResponseDTO();
+       response.setStatus(isGiven);
+       return ResponseEntity.ok(response);
+   }
+   
+   @GetMapping("Rating/status/delivery-partner")
+   @Operation(summary = "Check if delivery partner rating is given", description = "Returns true if rating is given for a delivery partner in an order.")
+   public ResponseEntity<RatingResponseDTO> isDeliveryPartnerRatingGiven(
+           @RequestParam Long partnerId, 
+           @RequestParam int orderId,
+           @RequestParam Long customerId) {
+       Boolean isGiven = feedbackService.isDeliveryPartnerRatingGiven(orderId, customerId, partnerId);
+       RatingResponseDTO response = new RatingResponseDTO();
+       response.setStatus(isGiven);
+       return ResponseEntity.ok(response);
+   }
+}
+
+
+
+
+package com.cts.controller;
+
+import java.util.List;
+
+import com.cts.dto.FoodRequestDTO;
+import com.cts.dto.FoodResponseDTO;
+import io.swagger.v3.oas.annotations.Operation;
+import jakarta.validation.Valid;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import com.cts.service.FoodService;
+
+@RestController
+@RequestMapping("/api/v1/food")
+public class FoodController {
+
+
+    private FoodService foodService;
+
+    public FoodController(FoodService foodService) {
+        this.foodService = foodService;
+    }
+
+    @PostMapping("/register")
+    @Operation(summary = "Adding a Food", description = "Adding a Food")
+    public ResponseEntity<FoodResponseDTO> addFood(@Valid @RequestBody FoodRequestDTO requestFood) {
+        FoodResponseDTO responseFood = foodService.addFoodWithCategoryName(requestFood, requestFood.getCategoryName());
+        return new ResponseEntity<>(responseFood, HttpStatus.CREATED);
+
+    }
+
+    @GetMapping
+    @Operation(summary = "Getting all Food", description = "Getting all Food")
+    public ResponseEntity<List<FoodResponseDTO>> getAllFood() {
+        List<FoodResponseDTO> responseFoodlist = foodService.getAllFood();
+        return new ResponseEntity<>(responseFoodlist, HttpStatus.OK);
+
+    }
+
+    @GetMapping("/id")
+    @Operation(summary = "Getting Food by ID", description = "Getting Food by ID")
+    public ResponseEntity<FoodResponseDTO> getFoodById(@RequestParam int id) {
+        FoodResponseDTO responsefood = foodService.getFoodById(id);
+        if (responsefood != null) {
+            return new ResponseEntity<>(responsefood, HttpStatus.OK);
+        }
+        return new ResponseEntity<>(HttpStatus.NOT_FOUND);
+    }
+
+    @GetMapping("/category")
+    @Operation(summary = "Getting Food by Category", description = "Getting Food by Category")
+    public ResponseEntity<List<FoodResponseDTO>> getFoodByCategory(@RequestParam String category) {
+        List<FoodResponseDTO> responseFoodlist = foodService.getFoodByCategory(category);
+        return new ResponseEntity<>(responseFoodlist, HttpStatus.OK);
+
+    }
+
+    @GetMapping("/name")
+    @Operation(summary = "Getting Food by name", description = "Getting Food by name")
+    public ResponseEntity<FoodResponseDTO> getFoodByName(@RequestParam String name) {
+        FoodResponseDTO responseFood = foodService.getFoodByName(name);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+
+    }
+    @GetMapping("/active")
+    @Operation(summary = "Getting Active Food Only", description = "Getting active food items (status=true hardcoded for security)")
+    public ResponseEntity<List<FoodResponseDTO>> getActiveFood() {
+        List<FoodResponseDTO> responseFoodlist = foodService.getActiveFood();
+        return new ResponseEntity<>(responseFoodlist, HttpStatus.OK);
+    }
+
+    @PutMapping("/update/all")
+    @Operation(summary = "Updating a Food by id", description = "Updating a Food")
+    public ResponseEntity<FoodResponseDTO> updateFoodById(@Valid @RequestParam int id, @RequestBody FoodRequestDTO requestFood) {
+        FoodResponseDTO responseFood = foodService.updateFood(id, requestFood);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+
+    }
+
+    @PatchMapping("update/status")
+    @Operation(summary = "Updating Food Status by id", description = "Updating Food Status by id")
+    public ResponseEntity<FoodResponseDTO> updateFoodStatusById(@RequestParam int id, @RequestParam boolean status) {
+        FoodResponseDTO responseFood = foodService.updateFoodStatus(id, status);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+    }
+    @PatchMapping("update/price")
+    @Operation(summary = "Updating Food Price by id", description = "Updating Food Price by id")
+    public ResponseEntity<FoodResponseDTO> updateFoodPriceById(@RequestParam int id, @RequestParam double price) {
+        FoodResponseDTO responseFood = foodService.updateFoodPrice(id, price);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+    }
+    @PatchMapping("update/category")
+    @Operation(summary = "Updating Food Category by id", description = "Updating Food Category by id")
+    public ResponseEntity<FoodResponseDTO> updateFoodCategoryById(@RequestParam int id, @RequestParam String categoryName) {
+        FoodResponseDTO responseFood = foodService.updateFoodCategory(id, categoryName);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+    }
+
+    @PatchMapping("update/name")
+    @Operation(summary = "Updating Food Name by id", description = "Updating Food Name by id")
+    public ResponseEntity<FoodResponseDTO> updateFoodNameById(@RequestParam int id, @RequestParam String name) {
+        FoodResponseDTO responseFood = foodService.updateFoodName(id, name);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+    }
+    @PatchMapping("update/description")
+    @Operation(summary = "Updating Food Description by id", description = "Updating Food Description by id")
+    public ResponseEntity<FoodResponseDTO> updateFoodDescriptionById(@RequestParam int id, @RequestParam String description) {
+        FoodResponseDTO responseFood = foodService.updateFoodDescription(id, description);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+    }
+    @PatchMapping("update/img")
+    @Operation(summary = "Updating Food Image by id", description = "Updating Food Image by id")
+    public ResponseEntity<FoodResponseDTO> updateFoodImageById(@RequestParam int id, @RequestParam String img) {
+        FoodResponseDTO responseFood = foodService.updateFoodImage(id, img);
+        return new ResponseEntity<>(responseFood, HttpStatus.OK);
+    }
+
+}
+
+
+
+
+
+package com.cts.controller;
+
+import com.cts.entity.Order;
+import com.cts.dto.OrderPlacementRequestDTO;
+import com.cts.dto.OrderPlacementResponseDTO;
+import com.cts.dto.OrderResponseDTO;
+import com.cts.enums.OrderStatus;
+import com.cts.service.CustomerOrderService;
+import com.cts.service.AdminOrderService;
+import com.cts.service.DeliveryPartnerOrderService;
+import com.cts.service.CommonOrderService;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+
+
+@RestController
+@RequestMapping("/api/v1/orders")
+public class FoodOrderController {
+
+    private final CustomerOrderService customerOrderService;
+    private final AdminOrderService adminOrderService;
+    private final DeliveryPartnerOrderService deliveryPartnerOrderService;
+    private final CommonOrderService commonOrderService;
+
+    public FoodOrderController(
+        CustomerOrderService customerOrderService,
+        AdminOrderService adminOrderService,
+        DeliveryPartnerOrderService deliveryPartnerOrderService,
+        CommonOrderService commonOrderService
+    ) {
+        this.customerOrderService = customerOrderService;
+        this.adminOrderService = adminOrderService;
+        this.deliveryPartnerOrderService = deliveryPartnerOrderService;
+        this.commonOrderService = commonOrderService;
+    }
+
+
+
+    @PostMapping("/place")
+    public ResponseEntity<OrderPlacementResponseDTO> placeOrder(@RequestBody OrderPlacementRequestDTO request) {
+        OrderPlacementResponseDTO response = customerOrderService.placeOrder(request);
+        return new ResponseEntity<>(response, HttpStatus.CREATED);
+    }
+    
+ 
+    @GetMapping("/{orderId}")
+    public ResponseEntity<Order> getMyOrder(@PathVariable int orderId) {
+        Order order = customerOrderService.getMyOrder(orderId);
+        return ResponseEntity.ok(order);
+    }
+    
+
+
+    @GetMapping("/all")
+    public ResponseEntity<List<OrderResponseDTO>> viewAllOrders() {
+        List<OrderResponseDTO> orders = commonOrderService.getAllOrdersDtoForCurrentUser();
+        return ResponseEntity.ok(orders);
+    }
+    
+  
+    @PutMapping("/status/{orderId}")
+    public ResponseEntity<OrderPlacementResponseDTO> updateStatus(
+        @PathVariable int orderId, 
+        @RequestParam OrderStatus newStatus
+    ) {
+        OrderPlacementResponseDTO updatedOrder = adminOrderService.updateOrderStatus(orderId, newStatus);
+        return ResponseEntity.ok(updatedOrder);
+    }
+
+    
+    @PatchMapping("/cancel/{orderId}")
+    public ResponseEntity<OrderPlacementResponseDTO> cancelOrder(@PathVariable int orderId) {
+        OrderPlacementResponseDTO response = customerOrderService.cancelOrder(orderId);
+        return ResponseEntity.ok(response);
+    }
+
+  
+    @PutMapping("/assign/{orderId}")
+    public ResponseEntity<OrderPlacementResponseDTO> assignPartner(
+        @PathVariable int orderId, 
+        @RequestParam Long partnerId
+    ) {
+        OrderPlacementResponseDTO assignedOrder = adminOrderService.assignDeliveryPartner(orderId, partnerId);
+        return ResponseEntity.ok(assignedOrder);
+    }
+
+  
+    @PatchMapping("/Deliverypartner/ordercompleted")
+    public ResponseEntity<OrderPlacementResponseDTO> markOrderCompleted(
+        @RequestParam int orderId,
+        @RequestParam String otp
+    ) {
+        OrderPlacementResponseDTO completedOrder = deliveryPartnerOrderService.markOrderCompleted(orderId, otp);
+        return ResponseEntity.ok(completedOrder);
+    }
+}
+
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
+
+@Entity
+@Table(name = "cart")
+public class Cart {
+    
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    
+    @Column(name = "user_id", nullable = false)
+    private Long userId;
+    
+    @ManyToOne
+    @JoinColumn(name = "food_id", nullable = false)
+    private Food food;
+    
+    @Column(nullable = false)
+    private int quantity;
+    
+    @Column(name = "created_at")
+    private LocalDateTime createdAt;
+    
+    @PrePersist
+    protected void onCreate() {
+        createdAt = LocalDateTime.now();
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public void setId(Long id) {
+        this.id = id;
+    }
+
+   
+    public Food getFood() {
+        return food;
+    }
+
+    public void setFood(Food food) {
+        this.food = food;
+    }
+
+    public int getQuantity() {
+        return quantity;
+    }
+
+    public void setQuantity(int quantity) {
+        this.quantity = quantity;
+    }
+
+    public LocalDateTime getCreatedAt() {
+        return createdAt;
+    }
+
+    public void setCreatedAt(LocalDateTime createdAt) {
+        this.createdAt = createdAt;
+    }
+
+	public Long getUserId() {
+		return userId;
+	}
+
+	public void setUserId(Long userId) {
+		this.userId = userId;
+	}
+   
+}
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+
+
+@Entity
+public class Category {
+	@Id
+	@GeneratedValue(strategy = GenerationType.IDENTITY)
+	private int id;
+	private String name;
+
+	public int getId() {
+		return id;
+	}
+	public void setId(int id) {
+		this.id = id;
+	}
+	public String getName() {
+		return name;
+	}
+	public void setName(String name) {
+		this.name = name;
+	}
+
+	
+	
+	
+}
+
+
+
+
+package com.cts.entity;
+
+import java.time.LocalDate;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+
+@Entity
+public class Feedback {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private int feedbackId;
+
+    @Column(nullable = true)
+    private Integer partnerRating;
+
+    @Column(nullable = true)
+    private Integer foodRating;
+
+    private LocalDate dateOfFeedback;
+
+    private Integer orderId;
+    
+    private long  customer;
+
+    private long deliveryPartner;
+
+    @ManyToOne
+    @JoinColumn(name="food_id", nullable = true)
+    private Food food;
+
+    public int getFeedbackId() {
+        return feedbackId;
+    }
+
+    public void setFeedbackId(int feedbackId) {
+        this.feedbackId = feedbackId;
+    }
+
+
+    public Integer getPartnerRating() {
+        return partnerRating;
+    }
+
+    public void setPartnerRating(Integer partnerRating) {
+        this.partnerRating = partnerRating;
+    }
+
+    public Integer getFoodRating() {
+        return foodRating;
+    }
+
+    public void setFoodRating(Integer foodRating) {
+        this.foodRating = foodRating;
+    }
+
+    public LocalDate getDateOfFeedback() {
+        return dateOfFeedback;
+    }
+
+    public void setDateOfFeedback(LocalDate dateOfFeedback) {
+        this.dateOfFeedback = dateOfFeedback;
+    }
+
+
+    public Food getFood() {
+        return food;
+    }
+
+    public void setFood(Food food) {
+        this.food = food;
+    }
+
+	public long getCustomer() {
+		return customer;
+	}
+
+	public void setCustomer(long customer) {
+		this.customer = customer;
+	}
+
+	public long getDeliveryPartner() {
+		return deliveryPartner;
+	}
+
+	public void setDeliveryPartner(long deliveryPartner) {
+		this.deliveryPartner = deliveryPartner;
+	}
+
+	public Integer getOrderId() {
+		return orderId;
+	}
+
+	public void setOrderId(Integer orderId) {
+		this.orderId = orderId;
+	}
+    
+}
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.Transient;
+
+
+@Entity
+public class Food {
+	@Id
+	@GeneratedValue(strategy = GenerationType.IDENTITY)
+	private int id;
+	private String name;
+	private String img;
+	private double price;
+	private String description;
+	private boolean status;
+	private float avgRating;
+	@ManyToOne
+	@JoinColumn(name="category_id")
+	private Category category;
+	
+	@Transient
+	private String categoryName;
+	
+	public int getId() {
+		return id;
+	}
+	public void setId(int id) {
+		this.id = id;
+	}
+	public String getName() {
+		return name;
+	}
+	public void setName(String name) {
+		this.name = name;
+	}
+	public String getImg() {
+		return img;
+	}
+	public void setImg(String img) {
+		this.img = img;
+	}
+	public double getPrice() {
+		return price;
+	}
+	public void setPrice(double price) {
+		this.price = price;
+	}
+	public String getDescription() {
+		return description;
+	}
+	public void setDescription(String description) {
+		this.description = description;
+	}
+	public boolean isStatus() {
+		return status;
+	}
+	public void setStatus(boolean status) {
+		this.status = status;
+	}
+
+	public float getAvgRating() {
+		return avgRating;
+	}
+
+	public void setAvgRating(float avgRating) {
+		this.avgRating = avgRating;
+	}
+
+	public Category getCategory() {
+		return category;
+	}
+	public void setCategory(Category category) {
+		this.category = category;
+	}
+	public String getCategoryName() {
+		return categoryName;
+	}
+	public void setCategoryName(String categoryName) {
+		this.categoryName = categoryName;
+	}
+	
+	
+}
+
+
+
+package com.cts.entity;
+
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.List;
+
+import com.cts.enums.OrderStatus;
+import jakarta.persistence.*;
+
+@Entity
+@Table(name="orders")
+public class Order {
+	@Id
+	@GeneratedValue(strategy = GenerationType.IDENTITY)
+	private int id;
+	private Integer totalQty;
+	private Double totalPrice;
+	private LocalDate orderDate;
+	private LocalTime orderTime;
+	
+	@Enumerated(EnumType.STRING)
+	@Column(name = "order_status")
+	private OrderStatus orderStatus;
+	
+	@Column(name = "otp", length = 6)
+	private String otp;
+    
+    
+	
+	private long customer;
+    
+    
+	
+	private long deliveryPartner;
+	
+	@OneToMany(mappedBy = "order", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
+	private List<OrderItem> orderItems;
+	
+	public int getId() {
+		return id;
+	}
+	public void setId(int id) {
+		this.id = id;
+	}
+	public Integer getTotalQty() {
+		return totalQty;
+	}
+	public void setTotalQty(Integer totalQty) {
+		this.totalQty = totalQty;
+	}
+	public Double getTotalPrice() {
+		return totalPrice;
+	}
+	public void setTotalPrice(Double totalPrice) {
+		this.totalPrice = totalPrice;
+	}
+	public LocalDate getOrderDate() {
+		return orderDate;
+	}
+	public void setOrderDate(LocalDate orderDate) {
+		this.orderDate = orderDate;
+	}
+	public LocalTime getOrderTime() {
+		return orderTime;
+	}
+	public void setOrderTime(LocalTime orderTime) {
+		this.orderTime = orderTime;
+	}
+	public OrderStatus getOrderStatus() {
+		return orderStatus;
+	}
+	public void setOrderStatus(OrderStatus orderStatus) {
+		this.orderStatus = orderStatus;
+	}
+	public String getOtp() {
+		return otp;
+	}
+	public void setOtp(String otp) {
+		this.otp = otp;
+	}
+	
+	public long getCustomer() {
+		return customer;
+	}
+	public void setCustomer(long customer) {
+		this.customer = customer;
+	}
+	public long getDeliveryPartner() {
+		return deliveryPartner;
+	}
+	public void setDeliveryPartner(long deliveryPartner) {
+		this.deliveryPartner = deliveryPartner;
+	}
+	public List<OrderItem> getOrderItems() {
+		return orderItems;
+	}
+	public void setOrderItems(List<OrderItem> orderItems) {
+		this.orderItems = orderItems;
+	}
+	
+	
+
+}
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.OneToOne;
+
+@Entity
+
+public class OrderAddress {
+	@Id
+	@GeneratedValue(strategy = GenerationType.IDENTITY)
+	private int id;
+	private String firstName;
+	private String lastName;
+	private String street;
+	private String city;
+	private String state;
+	private String pin;
+	private String phoneNo;
+	@OneToOne
+	@JoinColumn(name="order_id")
+	private Order order;
+	public int getId() {
+		return id;
+	}
+	public void setId(int id) {
+		this.id = id;
+	}
+	public String getFirstName() {
+		return firstName;
+	}
+	public void setFirstName(String firstName) {
+		this.firstName = firstName;
+	}
+	public String getLastName() {
+		return lastName;
+	}
+	public void setLastName(String lastName) {
+		this.lastName = lastName;
+	}
+	public String getStreet() {
+		return street;
+	}
+	public void setStreet(String street) {
+		this.street = street;
+	}
+	public String getCity() {
+		return city;
+	}
+	public void setCity(String city) {
+		this.city = city;
+	}
+	public String getState() {
+		return state;
+	}
+	public void setState(String state) {
+		this.state = state;
+	}
+	public String getPin() {
+		return pin;
+	}
+	public void setPin(String pin) {
+		this.pin = pin;
+	}
+	public String getPhoneNo() {
+		return phoneNo;
+	}
+	public void setPhoneNo(String phoneNo) {
+		this.phoneNo = phoneNo;
+	}
+	public Order getOrder() {
+		return order;
+	}
+	public void setOrder(Order order) {
+		this.order = order;
+	}
+	
+}
+
+
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.*;
+
+@Entity
+public class OrderItem {
+    
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "order_id") 
+    private Order order; 
+    
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "food_id")
+    private Food food;
+
+    private Integer quantity;
+    private Double price;
+	public Integer getId() {
+		return id;
+	}
+	public void setId(Integer id) {
+		this.id = id;
+	}
+	public Order getOrder() {
+		return order;
+	}
+	public void setOrder(Order order) {
+		this.order = order;
+	}
+	public Food getFood() {
+		return food;
+	}
+	public void setFood(Food food) {
+		this.food = food;
+	}
+	public Integer getQuantity() {
+		return quantity;
+	}
+	public void setQuantity(Integer quantity) {
+		this.quantity = quantity;
+	}
+	public Double getPrice() {
+		return price;
+	}
+	public void setPrice(Double price) {
+		this.price = price;
+	}
+
+    
+}
+
+
+
+
+
+package com.cts.enums;
+
+public enum OrderStatus {
+    PENDING("Pending"),
+    OUT("Out"),
+    DELIVERED("Delivered"),
+    CANCELLED("Cancelled");
+
+    private final String displayName;
+
+    OrderStatus(String displayName) {
+        this.displayName = displayName;
+    }
+
+    public String getDisplayName() {
+        return displayName;
+    }
+}
+
+
+
+
+
+package com.cts.model;
+
+public class Admin extends User {
+    
+    public Admin() {
+        super();
+    }
+    
+    public Admin(Long id, String email, String name) {
+        super(id, email, name, "admin");
+    }
+}
+
+
+
+package com.cts.model;
+
+public class Customer extends User {
+    
+    public Customer() {
+        super();
+    }
+    
+    public Customer(Long id, String email, String name) {
+        super(id, email, name, "customer");
+    }
+}
+
+
+package com.cts.model;
+
+public class DeliveryPartner extends User {
+    private int rating;
+    
+    public DeliveryPartner() {
+        super();
+    }
+    
+    public DeliveryPartner(Long id, String email, String name) {
+        super(id, email, name, "deliveryPartner");
+    }
+    
+    public int getRating() {
+        return rating;
+    }
+    
+    public void setRating(int rating) {
+        this.rating = rating;
+    }
+}
+
+
+package com.cts.model;
+
+import org.springframework.http.HttpStatus;
+
+public class ErrorResponse {
+	private String errorMessage;
+	private HttpStatus status;
+	
+
+	public String getErrorMessage() {
+		return errorMessage;
+	}
+	public void setErrorMessage(String errorMessage) {
+		this.errorMessage = errorMessage;
+	}
+	public HttpStatus getStatus() {
+		return status;
+	}
+	public void setStatus(HttpStatus status) {
+		this.status = status;
+	}
+	public ErrorResponse(String errorMessage, HttpStatus status) {
+		super();
+		this.errorMessage = errorMessage;
+		this.status = status;
+	}
+	public ErrorResponse() {
+		super();
+	}
+}
+
+
+
+
+package com.cts.model;
+
+
+public class User {
+    private Long id;
+    private String email;
+    private String name;
+    private String phno;
+    private String location;
+    private boolean status;
+    private Boolean availabilityStatus;
+    private String role;
+    private int totalOrders;
+    
+    public User() {}
+    
+    public User(Long id, String email, String name, String role) {
+        this.id = id;
+        this.email = email;
+        this.name = name;
+        this.role = role;
+    }
+    
+    public Long getId() {
+        return id;
+    }
+    
+    public void setId(Long id) {
+        this.id = id;
+    }
+    
+    public String getEmail() {
+        return email;
+    }
+    
+    public void setEmail(String email) {
+        this.email = email;
+    }
+    
+    public String getName() {
+        return name;
+    }
+    
+    public void setName(String name) {
+        this.name = name;
+    }
+    
+    public String getPhno() {
+        return phno;
+    }
+    
+    public void setPhno(String phno) {
+        this.phno = phno;
+    }
+    
+    public String getLocation() {
+        return location;
+    }
+    
+    public void setLocation(String location) {
+        this.location = location;
+    }
+    
+    public boolean isStatus() {
+        return status;
+    }
+    
+    public void setStatus(boolean status) {
+        this.status = status;
+    }
+    
+    public Boolean getAvailabilityStatus() {
+        return availabilityStatus;
+    }
+    
+    public void setAvailabilityStatus(Boolean availabilityStatus) {
+        this.availabilityStatus = availabilityStatus;
+    }
+    
+    public String getRole() {
+        return role;
+    }
+    
+    public void setRole(String role) {
+        this.role = role;
+    }
+    
+    public int getTotalOrders() {
+        return totalOrders;
+    }
+    
+    public void setTotalOrders(int totalOrders) {
+        this.totalOrders = totalOrders;
+    }
+}
+
+
+
+
+package com.cts.repository;
+
+import com.cts.entity.Cart;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.Optional;
+
+@Repository
+public interface CartRepository extends JpaRepository<Cart, Long> {
+    
+    List<Cart> findByUserId(Long userId);
+    
+    Optional<Cart> findByUserIdAndFoodId(Long userId, int foodId);
+    
+    @Transactional
+    @Modifying
+    void deleteByUserIdAndFoodId(Long userId, int foodId);
+    
+    @Transactional
+    @Modifying
+    void deleteByUserId(Long userId);
+}
+
+
+
+
+
+
+package com.cts.repository;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.stereotype.Repository;
+
+import com.cts.entity.Category;
+
+@Repository
+public interface CategoryRepository extends JpaRepository<Category, Integer> {
+    
+    Category findByName(String name);
+    
+}
+
+
+
+package com.cts.repository;
+
+import com.cts.entity.Feedback;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+
+@Repository
+public interface FeedbackRepository extends JpaRepository<Feedback, Integer> {
+    List<Feedback> findByCustomer(Long customerId);
+    List<Feedback> findByDeliveryPartner(Long deliveryPartnerId);
+    
+    List<Feedback> findByFoodId(Integer foodId);
+    
+    @Query("SELECT AVG(f.foodRating) FROM Feedback f WHERE f.food.id = :foodId")
+    Float findAverageRatingByFoodId(@Param("foodId") int foodId);
+    
+    @Query("SELECT COUNT(f) > 0 FROM Feedback f WHERE f.orderId = :orderId AND f.customer = :customerId AND f.food.id = :foodId")
+    boolean existsByOrderIdAndCustomerAndFoodId(@Param("orderId") int orderId, @Param("customerId") long customerId, @Param("foodId") int foodId);
+    
+    @Query("SELECT COUNT(f) > 0 FROM Feedback f WHERE f.orderId = :orderId AND f.customer = :customerId AND f.deliveryPartner = :partnerId")
+    boolean existsByOrderIdAndCustomerAndDeliveryPartner(@Param("orderId") int orderId, @Param("customerId") long customerId, @Param("partnerId") long partnerId);
+}
+
+
+
+
+
+package com.cts.repository;
+
+import java.util.List;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import com.cts.entity.Food;
+
+public interface FoodRepository extends JpaRepository<Food, Integer>{
+
+	@Query("SELECT f FROM Food f WHERE f.category.name = :categoryName")
+	List<Food> findByCategoryName(@Param("categoryName") String categoryName);
+	List<Food> findByStatus(Boolean status);
+	Food findByName(String name);
+
+	
+}
+
+
+
+
+
+package com.cts.repository;
+
+import com.cts.entity.Order;
+import com.cts.entity.OrderAddress;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface OrderAddressRepository extends JpaRepository<OrderAddress, Integer> {
+    OrderAddress findByOrder(Order order);
+}
+
+
+
+
+
+package com.cts.repository;
+
+import com.cts.entity.Order;
+import com.cts.entity.OrderItem;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+
+public interface OrderItemRepository extends JpaRepository<OrderItem, Integer> {
+    List<OrderItem> findByOrder(Order order);
+}
+
+
+
+
+
+package com.cts.repository;
+
+import com.cts.entity.Order;
+import org.springframework.data.jpa.repository.JpaRepository;
+import java.util.List;
+
+public interface OrdersRepository extends JpaRepository<Order, Integer> {
+    
+    List<Order> findByCustomer(Long customerId);
+    List<Order> findByDeliveryPartner(Long deliveryPartnerId);
+}
+
+
+
+
+package com.cts.service;
+
+import com.cts.entity.*;
+import com.cts.repository.*;
+import com.cts.dto.*;
+import com.cts.enums.OrderStatus;
+import com.cts.exception.UnauthorizedActionException;
+import org.modelmapper.ModelMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.stream.Collectors;
+
+
+@Service
+public class AdminOrderService {
+    
+    private final OrdersRepository orderRepository;
+    private final CommonOrderService commonService;
+    private final ModelMapper mapper;
+    
+    public AdminOrderService(
+        OrdersRepository orderRepository,
+        CommonOrderService commonService,
+        ModelMapper mapper
+    ) {
+        this.orderRepository = orderRepository;
+        this.commonService = commonService;
+        this.mapper = mapper;
+    }
+    
+
+    @Transactional
+    public OrderPlacementResponseDTO updateOrderStatus(int orderId, OrderStatus newStatus) {
+        com.cts.model.User admin = commonService.getCurrentAuthenticatedUser();
+        
+        if (!(admin instanceof com.cts.model.Admin)) {
+            throw new UnauthorizedActionException("Only Admin can update order status.");
+        }
+        Order order = commonService.getOrderById(orderId);
+        order.setOrderStatus(newStatus);
+        Order savedOrder = orderRepository.save(order);
+        return mapper.map(savedOrder, OrderPlacementResponseDTO.class);
+    }
+    
+
+
+    @Transactional
+    public OrderPlacementResponseDTO assignDeliveryPartner(int orderId, Long partnerId) {
+        com.cts.model.User admin = commonService.getCurrentAuthenticatedUser();
+        
+        if (!(admin instanceof com.cts.model.Admin)) {
+            throw new UnauthorizedActionException("Only Admin can assign delivery partners.");
+        }
+        Order order = commonService.getOrderById(orderId);
+        com.cts.model.User partner = commonService.getUserById(partnerId);
+        if (!(partner instanceof com.cts.model.DeliveryPartner)) {
+            throw new UnauthorizedActionException("User with ID " + partnerId + " is not a Delivery Partner.");
+        }
+        order.setDeliveryPartner(partnerId);
+        if (order.getOrderStatus() == OrderStatus.PENDING) {
+            order.setOrderStatus(OrderStatus.OUT);
+        }
+
+        Order savedOrder = orderRepository.save(order);
+        partner.setAvailabilityStatus(false);
+        return mapper.map(savedOrder, OrderPlacementResponseDTO.class);
+    }
+    
+
+
+    public List<OrderResponseDTO> getAllOrdersWithDetails() {
+        com.cts.model.User admin = commonService.getCurrentAuthenticatedUser();
+        if (!(admin instanceof com.cts.model.Admin)) {
+            throw new UnauthorizedActionException("Only Admin can view all orders.");
+        }
+        List<Order> orders = commonService.getAllOrders();
+        return orders.stream()
+            .map(this::mapToOrderResponseDto)
+            .collect(Collectors.toList());
+    }
+    
+
+
+    public Order getAnyOrder(int orderId) {
+        com.cts.model.User admin = commonService.getCurrentAuthenticatedUser();
+        if (!(admin instanceof com.cts.model.Admin)) {
+            throw new UnauthorizedActionException("Only Admin can view any order.");
+        }
+        return commonService.getOrderById(orderId);
+    }
+    
+
+
+    private OrderResponseDTO mapToOrderResponseDto(Order order) {
+        // Delegate to CommonOrderService to avoid code duplication
+        return commonService.mapToOrderResponseDto(order);
+    }
+
+}
+
+
+
+
+
+package com.cts.service;
+
+import com.cts.dto.CartRequestDTO;
+import com.cts.dto.CartResponseDTO;
+
+import java.util.List;
+import java.util.Map;
+
+public interface CartService {
+    
+    CartResponseDTO addToCart(Long userId, CartRequestDTO cartRequestDto);
+    CartResponseDTO updateQuantity(Long userId, int foodId, int quantity);
+    void removeFromCart(Long userId, int foodId);
+    List<CartResponseDTO> getCartItems(Long userId);
+    void clearCart(Long userId);
+    Map<String, Object> getCartSummary(Long userId);
+}
+
+
+
+
+
+
+
+
+package com.cts.service;
+
+import com.cts.dto.CartRequestDTO;
+import com.cts.dto.CartResponseDTO;
+import com.cts.entity.Cart;
+import com.cts.entity.Food;
+
+import com.cts.exception.ResourceNotFoundException;
+import com.cts.repository.CartRepository;
+import com.cts.repository.FoodRepository;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
+
+@Service
+public class CartServiceImpl implements CartService {
+    
+    @Autowired
+    private CartRepository cartRepository;
+    
+    @Autowired
+    private UserService userService;
+    
+    @Autowired
+    private FoodRepository foodRepository;
+    
+    @Override
+    @Transactional
+    public CartResponseDTO addToCart(Long userId, CartRequestDTO cartRequestDto) {
+        System.out.println("CartService - Adding to cart - User ID: " + userId + ", Food ID: " + cartRequestDto.getFoodId());
+        
+        // Validate user exists via auth service
+        com.cts.model.User user = userService.getUserById(userId);
+        if (user == null) {
+            System.err.println("User not found with id: " + userId);
+            throw new ResourceNotFoundException("User not found with id: " + userId);
+        }
+        
+        System.out.println("User found: " + user.getName());
+        
+        Food food = foodRepository.findById(cartRequestDto.getFoodId())
+                .orElseThrow(() -> {
+                    System.err.println("Food not found with id: " + cartRequestDto.getFoodId());
+                    return new ResourceNotFoundException("Food not found with id: " + cartRequestDto.getFoodId());
+                });
+        
+        System.out.println("Food found: " + food.getName());
+
+        if (!food.isStatus()) {
+            System.err.println("Food is not active: " + food.getName());
+            throw new IllegalStateException("Food item is not available");
+        }
+
+        Optional<Cart> existingCart = cartRepository.findByUserIdAndFoodId(userId, cartRequestDto.getFoodId());
+        
+        Cart cart;
+        if (existingCart.isPresent()) {
+            System.out.println("Updating existing cart item");
+
+            cart = existingCart.get();
+            cart.setQuantity(cart.getQuantity() + cartRequestDto.getQuantity());
+        } else {
+            System.out.println("Creating new cart item");
+
+            cart = new Cart();
+            cart.setUserId(userId);
+            cart.setFood(food);
+            cart.setQuantity(cartRequestDto.getQuantity());
+        }
+        
+        cart = cartRepository.save(cart);
+        System.out.println("Cart saved successfully with ID: " + cart.getId());
+        return convertToDto(cart);
+    }
+    
+    @Override
+    @Transactional
+    public CartResponseDTO updateQuantity(Long userId, int foodId, int quantity) {
+        Cart cart = cartRepository.findByUserIdAndFoodId(userId, foodId)
+                .orElseThrow(() -> new ResourceNotFoundException("Cart item not found"));
+        
+        if (quantity <= 0) {
+            throw new IllegalArgumentException("Quantity must be greater than 0");
+        }
+        
+        cart.setQuantity(quantity);
+        cart = cartRepository.save(cart);
+        return convertToDto(cart);
+    }
+    
+    @Override
+    @Transactional
+    public void removeFromCart(Long userId, int foodId) {
+        Cart cart = cartRepository.findByUserIdAndFoodId(userId, foodId)
+                .orElseThrow(() -> new ResourceNotFoundException("Cart item not found"));
+        
+        cartRepository.delete(cart);
+    }
+    
+    @Override
+    public List<CartResponseDTO> getCartItems(Long userId) {
+        List<Cart> cartItems = cartRepository.findByUserId(userId);
+        return cartItems.stream()
+                .map(this::convertToDto)
+                .collect(Collectors.toList());
+    }
+    
+    @Override
+    @Transactional
+    public void clearCart(Long userId) {
+        cartRepository.deleteByUserId(userId);
+    }
+    
+    @Override
+    public Map<String, Object> getCartSummary(Long userId) {
+        List<Cart> cartItems = cartRepository.findByUserId(userId);
+        
+        double totalAmount = cartItems.stream()
+                .mapToDouble(cart -> cart.getFood().getPrice() * cart.getQuantity())
+                .sum();
+        
+        int totalItems = cartItems.stream()
+                .mapToInt(Cart::getQuantity)
+                .sum();
+        
+        Map<String, Object> summary = new HashMap<>();
+        summary.put("totalAmount", totalAmount);
+        summary.put("totalItems", totalItems);
+        summary.put("itemCount", cartItems.size());
+        
+        return summary;
+    }
+    
+    private CartResponseDTO convertToDto(Cart cart) {
+        CartResponseDTO dto = new CartResponseDTO();
+        dto.setId(cart.getId());
+        dto.setFoodId(cart.getFood().getId());
+        dto.setFoodName(cart.getFood().getName());
+        dto.setFoodImage(cart.getFood().getImg());
+        dto.setCategoryName(cart.getFood().getCategory() != null ? cart.getFood().getCategory().getName() : null);
+        dto.setPrice(cart.getFood().getPrice());
+        dto.setQuantity(cart.getQuantity());
+        dto.setTotalPrice(cart.getFood().getPrice() * cart.getQuantity());
+        dto.setCreatedAt(cart.getCreatedAt());
+        return dto;
+    }
+}
+
+
+
+package com.cts.service;
+
+import java.util.List;
+
+import com.cts.dto.CategoryRequestDTO;
+import com.cts.dto.CategoryResponseDTO;
+import com.cts.entity.Food;
+import com.cts.exception.CategoryAlreadyExistException;
+import com.cts.exception.CategoryNotFoundException;
+import com.cts.repository.CategoryRepository;
+
+import org.modelmapper.ModelMapper;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import com.cts.entity.Category;
+
+
+@Service
+public class CategoryServiceImpl implements CategoryService{
+
+
+    private CategoryRepository categoryRepo;
+    private ModelMapper mapper;
+
+    public CategoryServiceImpl(CategoryRepository categoryRepo, ModelMapper mapper) {
+        this.categoryRepo = categoryRepo;
+        this.mapper = mapper;
+    }
+
+    public CategoryResponseDTO addCategory(CategoryRequestDTO requestCategory) {
+        if(categoryRepo.findByName(requestCategory.getName())!=null){
+            throw new CategoryAlreadyExistException("Category already exists with name - "+requestCategory.getName());
+        }
+        Category category= mapper.map(requestCategory, Category.class);
+        category=categoryRepo.save(category);
+        CategoryResponseDTO responseCategory= mapper.map(category, CategoryResponseDTO.class);
+        return responseCategory;
+    }
+
+    public List<CategoryResponseDTO> getAllCategories() {
+        List<Category> category = categoryRepo.findAll();
+        if(category.size()==0){
+            throw new CategoryNotFoundException("No categories found");
+        }
+        List<CategoryResponseDTO> responseCategorieslist = category.stream()
+                .map(cat -> mapper.map(cat, CategoryResponseDTO.class))
+                .toList();
+        return responseCategorieslist;
+    }
+
+    public CategoryResponseDTO getCategoryById(int id) {
+        Category category=categoryRepo.findById(id).orElseThrow(()->new CategoryNotFoundException("Category not found with id - "+id));
+        CategoryResponseDTO responseCategory= mapper.map(category, CategoryResponseDTO.class);
+        return responseCategory;
+
+    }
+
+    public CategoryResponseDTO getCategoryByName(String name) {
+        Category category=categoryRepo.findByName(name);
+        if(category == null){
+            throw new CategoryNotFoundException("Category not found with name - "+name);
+        }
+        CategoryResponseDTO responseCategory= mapper.map(category, CategoryResponseDTO.class);
+        return responseCategory;
+
+    }
+
+    public CategoryResponseDTO updateCategory(int id,CategoryRequestDTO requestCategory) {
+        Category existingCategory=categoryRepo.findById(id).orElseThrow(()->new CategoryNotFoundException("Category not found with id - "+id));
+        existingCategory.setName(requestCategory.getName());
+        existingCategory=categoryRepo.save(existingCategory);
+        CategoryResponseDTO responseCategory= mapper.map(existingCategory, CategoryResponseDTO.class);
+        return responseCategory;
+    }
+}
+
+
+
+
+package com.cts.service;
+
+import com.cts.dto.OrderAddressDTO;
+import com.cts.dto.OrderItemResponseDTO;
+import com.cts.dto.OrderResponseDTO;
+import com.cts.entity.Order;
+import com.cts.entity.OrderAddress;
+import com.cts.entity.OrderItem;
+import com.cts.repository.OrderAddressRepository;
+import com.cts.repository.OrderItemRepository;
+import com.cts.repository.OrdersRepository;
+import com.cts.exception.ResourceNotFoundException;
+import org.modelmapper.ModelMapper;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+
+import java.util.List;
+import java.util.stream.Collectors;
+
+
+@Service
+public class CommonOrderService {
+    
+    private final OrdersRepository orderRepository;
+    private final UserService userService;
+    private final OrderAddressRepository orderAddressRepository;
+    private final OrderItemRepository orderItemRepository;
+    private final ModelMapper mapper;
+    
+    public CommonOrderService(
+        OrdersRepository orderRepository, 
+        UserService userService,
+        OrderAddressRepository orderAddressRepository,
+        OrderItemRepository orderItemRepository,
+        ModelMapper mapper
+    ) {
+        this.orderRepository = orderRepository;
+        this.userService = userService;
+        this.orderAddressRepository = orderAddressRepository;
+        this.orderItemRepository = orderItemRepository;
+        this.mapper = mapper;
+    }
+    
+   
+    public com.cts.model.User getCurrentAuthenticatedUser() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        String email = authentication.getName();
+        com.cts.model.User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with email: " + email);
+        }
+        return user;
+    }
+    
+
+    public com.cts.model.User getUserById(Long id) {
+        com.cts.model.User user = userService.getUserById(id);
+        if (user == null) {
+            throw new ResourceNotFoundException("User not found with id: " + id);
+        }
+        return user;
+    }
+    
+
+    public Order getOrderById(int orderId) {
+        return orderRepository.findById(orderId)
+                .orElseThrow(() -> new ResourceNotFoundException("Order not found with ID: " + orderId));
+    }
+    
+
+    public List<Order> getAllOrders() {
+        return orderRepository.findAll();
+    }
+    
+
+    public List<Order> getOrdersByCustomer(com.cts.model.User customer) {
+        return orderRepository.findByCustomer(customer.getId());
+    }
+    
+
+    public List<Order> getOrdersByDeliveryPartner(com.cts.model.User partner) {
+        return orderRepository.findByDeliveryPartner(partner.getId());
+    }
+    
+   
+    public List<Order> getOrdersForCurrentUser() {
+        com.cts.model.User user = getCurrentAuthenticatedUser();
+        
+        if (user instanceof com.cts.model.Admin) {
+            return getAllOrders();
+        } else if (user instanceof com.cts.model.Customer) {
+            return getOrdersByCustomer(user);
+        } else if (user instanceof com.cts.model.DeliveryPartner) {
+            return getOrdersByDeliveryPartner(user);
+        } else {
+            throw new ResourceNotFoundException("Invalid user role");
+        }
+    }
+    
+   
+    public List<OrderResponseDTO> getAllOrdersDtoForCurrentUser() {
+        List<Order> orders = getOrdersForCurrentUser();
+        
+        return orders.stream()
+            .map(this::mapToOrderResponseDto)
+            .collect(Collectors.toList());
+    }
+    
+    public OrderResponseDTO mapToOrderResponseDto(Order order) {
+        OrderResponseDTO dto = mapper.map(order, OrderResponseDTO.class);
+        
+        // Fetch customer details if customer ID exists
+        if (order.getCustomer() != 0) {
+            com.cts.model.User customer = userService.getUserById(order.getCustomer());
+            if (customer != null) {
+                dto.setCustomerId(Math.toIntExact(customer.getId()));
+                dto.setCustomerName(customer.getName());
+            }
+        }
+        
+        // Fetch delivery partner details if delivery partner ID exists
+        if (order.getDeliveryPartner() != 0) {
+            com.cts.model.User deliveryPartner = userService.getUserById(order.getDeliveryPartner());
+            if (deliveryPartner != null) {
+                dto.setDeliveryPartnerId(Math.toIntExact(deliveryPartner.getId()));
+                dto.setAssignDeliveryPerson(deliveryPartner.getName());
+            }
+        }
+       
+        OrderAddress orderAddress = orderAddressRepository.findByOrder(order);
+        if (orderAddress != null) {
+            dto.setOrderAddress(mapper.map(orderAddress, OrderAddressDTO.class));
+        }
+        
+       
+        List<OrderItem> orderItems = orderItemRepository.findByOrder(order);
+        if (!orderItems.isEmpty()) {
+            List<OrderItemResponseDTO> itemDTOs = orderItems.stream()
+                .map(item -> {
+                    OrderItemResponseDTO itemDTO = new OrderItemResponseDTO();
+                    itemDTO.setId(item.getId());
+                    if (item.getFood() != null) {
+                        itemDTO.setFoodId(item.getFood().getId());
+                        itemDTO.setFoodName(item.getFood().getName());
+                    }
+                    itemDTO.setQuantity(item.getQuantity());
+                    itemDTO.setPrice(item.getPrice());
+                    itemDTO.setSubtotal(item.getQuantity() * item.getPrice());
+                    return itemDTO;
+                })
+                .collect(Collectors.toList());
+            dto.setOrderItems(itemDTOs);
+        }
+        
+        return dto;
+    }
+}
+
+
+
+
+
+package com.cts.service;
+
+import com.cts.entity.*;
+import com.cts.repository.*;
+import com.cts.dto.*;
+import com.cts.enums.OrderStatus;
+import com.cts.exception.ResourceNotFoundException;
+import com.cts.exception.UnauthorizedActionException;
+import org.modelmapper.ModelMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
+
+
+@Service
+public class CustomerOrderService {
+    
+    private final OrdersRepository orderRepository;
+    private final FoodRepository foodRepository;
+    private final OrderItemRepository orderItemRepository;
+    private final OrderAddressRepository orderAddressRepository;
+    private final CommonOrderService commonService;
+    private final ModelMapper mapper;
+    
+    public CustomerOrderService(
+        OrdersRepository orderRepository,
+        FoodRepository foodRepository,
+        OrderItemRepository orderItemRepository,
+        OrderAddressRepository orderAddressRepository,
+        CommonOrderService commonService,
+        ModelMapper mapper
+    ) {
+        this.orderRepository = orderRepository;
+        this.foodRepository = foodRepository;
+        this.orderItemRepository = orderItemRepository;
+        this.orderAddressRepository = orderAddressRepository;
+        this.commonService = commonService;
+        this.mapper = mapper;
+    }
+    
+
+    @Transactional
+    public OrderPlacementResponseDTO placeOrder(OrderPlacementRequestDTO request) {
+        com.cts.model.User customer = commonService.getCurrentAuthenticatedUser();
+        if (!(customer instanceof com.cts.model.Customer)) {
+            throw new UnauthorizedActionException("Only customers can place orders.");
+        }
+        Order order = new Order();
+        order.setCustomer(customer.getId());
+        order.setOrderDate(LocalDate.now());
+        order.setOrderTime(LocalTime.now());
+        order.setOrderStatus(OrderStatus.PENDING);
+        
+        // Generate 6-digit OTP
+        String otp = String.format("%06d", (int)(Math.random() * 1000000));
+        order.setOtp(otp);
+        
+        double totalPrice = 0.0;
+        int totalQty = 0;
+        List<OrderItem> orderItems = new ArrayList<>();
+        
+        for (OrderItemDTO itemDto : request.getItems()) {
+            Food food = foodRepository.findById(itemDto.getFoodId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Food not found with ID: " + itemDto.getFoodId()));
+
+            OrderItem orderItem = new OrderItem();
+            orderItem.setOrder(order);
+            orderItem.setFood(food);
+            orderItem.setQuantity(itemDto.getQuantity());
+            orderItem.setPrice(food.getPrice());
+
+            totalPrice += food.getPrice() * itemDto.getQuantity();
+            totalQty += itemDto.getQuantity();
+            orderItems.add(orderItem);
+        }
+
+        order.setTotalPrice(totalPrice);
+        order.setTotalQty(totalQty);
+        Order savedOrder = orderRepository.save(order);
+        
+        OrderAddress orderAddress = new OrderAddress();
+        orderAddress.setFirstName(request.getAddress().getFirstName());
+        orderAddress.setLastName(request.getAddress().getLastName());
+        orderAddress.setStreet(request.getAddress().getStreet());
+        orderAddress.setCity(request.getAddress().getCity());
+        orderAddress.setState(request.getAddress().getState());
+        orderAddress.setPin(request.getAddress().getPin());
+        orderAddress.setPhoneNo(request.getAddress().getPhoneNo());
+        orderAddress.setOrder(savedOrder);
+        orderAddressRepository.save(orderAddress);
+        
+       
+        orderItems.forEach(item -> item.setOrder(savedOrder));
+        orderItemRepository.saveAll(orderItems);
+
+        return mapper.map(savedOrder, OrderPlacementResponseDTO.class);
+    }
+    
+
+
+    @Transactional
+    public OrderPlacementResponseDTO cancelOrder(int orderId) {
+        com.cts.model.User customer = commonService.getCurrentAuthenticatedUser();
+        Order order = commonService.getOrderById(orderId);
+        if (order.getCustomer() != customer.getId()) {
+            throw new UnauthorizedActionException("You can only cancel your own orders.");
+        }
+        if (order.getOrderStatus() == OrderStatus.DELIVERED || 
+            order.getOrderStatus() == OrderStatus.CANCELLED) {
+            throw new IllegalStateException("Order status is " + 
+                order.getOrderStatus().getDisplayName() + ". Cannot cancel.");
+        }
+        order.setOrderStatus(OrderStatus.CANCELLED);
+        Order savedOrder = orderRepository.save(order);
+        
+        return mapper.map(savedOrder, OrderPlacementResponseDTO.class);
+    }
+    
+
+
+
+    public List<OrderResponseDTO> getMyOrders() {
+        com.cts.model.User customer = commonService.getCurrentAuthenticatedUser();
+        List<Order> orders = commonService.getOrdersByCustomer(customer);
+        return orders.stream()
+            .map(order -> mapToOrderResponseDto(order))
+            .collect(Collectors.toList());
+    }
+    
+
+
+
+    public Order getMyOrder(int orderId) {
+        com.cts.model.User customer = commonService.getCurrentAuthenticatedUser();
+        Order order = commonService.getOrderById(orderId);
+        if (order.getCustomer() != customer.getId()) {
+            throw new UnauthorizedActionException("You can only view your own orders.");
+        }
+        return order;
+    }
+    
+
+
+    private OrderResponseDTO mapToOrderResponseDto(Order order) {
+        // Delegate to CommonOrderService to avoid code duplication
+        return commonService.mapToOrderResponseDto(order);
+    }
+}
+
+
+
+
+package com.cts.service;
+
+import com.cts.entity.*;
+import com.cts.repository.*;
+import com.cts.dto.*;
+import com.cts.enums.OrderStatus;
+import com.cts.exception.UnauthorizedActionException;
+import org.modelmapper.ModelMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.stream.Collectors;
+
+
+@Service
+public class DeliveryPartnerOrderService {
+    
+    private final OrdersRepository orderRepository;
+    private final CommonOrderService commonService;
+    private final ModelMapper mapper;
+    
+    
+    public DeliveryPartnerOrderService(OrdersRepository orderRepository,
+			CommonOrderService commonService,
+			ModelMapper mapper) {
+		this.orderRepository = orderRepository;
+		this.commonService = commonService;
+		this.mapper = mapper;
+	}
+
+
+
+    @Transactional
+    public OrderPlacementResponseDTO markOrderCompleted(int orderId, String otp) {
+        com.cts.model.User partner = commonService.getCurrentAuthenticatedUser();
+        if (!(partner instanceof com.cts.model.DeliveryPartner)) {
+            throw new UnauthorizedActionException("Only Delivery Partners can mark orders as completed.");
+        }
+        Order order = commonService.getOrderById(orderId);
+        if (order.getDeliveryPartner() == 0 || 
+            order.getDeliveryPartner() != partner.getId()) {
+            throw new UnauthorizedActionException("You can only complete orders assigned to you.");
+        }
+        
+        
+        if (order.getOtp() == null || !order.getOtp().equals(otp)) {
+            throw new UnauthorizedActionException("Invalid OTP. Order cannot be marked as delivered.");
+        }
+        
+
+        order.setOrderStatus(OrderStatus.DELIVERED);
+        Order savedOrder = orderRepository.save(order);
+        
+
+        // Update delivery partner availability - this would need to be done via auth service API call
+        // For now, we'll just mark the order as delivered
+        // TODO: Add API call to auth service to update delivery partner status
+          
+        return mapper.map(savedOrder, OrderPlacementResponseDTO.class);
+    }
+    
+
+
+    public List<OrderResponseDTO> getMyAssignedOrders() {
+        com.cts.model.User partner = commonService.getCurrentAuthenticatedUser();
+        if (!(partner instanceof com.cts.model.DeliveryPartner)) {
+            throw new UnauthorizedActionException("Only Delivery Partners can view assigned orders.");
+        }
+        List<Order> orders = commonService.getOrdersByDeliveryPartner(partner);
+        return orders.stream()
+            .map(this::mapToOrderResponseDto)
+            .collect(Collectors.toList());
+    }
+    
+
+
+
+    public Order getMyAssignedOrder(int orderId) {
+        com.cts.model.User partner = commonService.getCurrentAuthenticatedUser();
+        Order order = commonService.getOrderById(orderId);
+        if (order.getDeliveryPartner() == 0 || 
+            order.getDeliveryPartner() != partner.getId()) {
+            throw new UnauthorizedActionException("You can only view orders assigned to you.");
+        }
+        return order;
+    }
+    
+
+
+    private OrderResponseDTO mapToOrderResponseDto(Order order) {
+        return commonService.mapToOrderResponseDto(order);
+    }
+}
+
+
+
+
+
+
+
+package com.cts.service;
+
+import java.time.LocalDate;
+import java.util.List;
+
+import com.cts.dto.DeliveryPartnerFeedbackRequestDTO;
+import com.cts.dto.DeliveryPartnerFeedbackResponseDTO;
+import com.cts.dto.FoodFeedbackRequestDTO;
+import com.cts.dto.FoodFeedbackResponseDTO;
+import com.cts.entity.Order;
+import com.cts.enums.OrderStatus;
+import com.cts.exception.PartnerIdNotFoundException;
+import com.cts.repository.*;
+import org.modelmapper.ModelMapper;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Service;
+
+import com.cts.entity.Feedback;
+import com.cts.entity.Food;
+import com.cts.exception.CustomerNotFoundException;
+import com.cts.exception.FoodIdNotFoundException;
+import com.cts.model.User;
+
+@Service
+public class FeedbackServiceImpl implements FeedbackService {
+    @Autowired
+    private ModelMapper modelMapper;
+
+    @Autowired
+    private FeedbackRepository feedbackRepo;
+
+    @Autowired
+    private UserService userService;
+
+    @Autowired
+    private FoodRepository foodRepo;
+    
+    @Autowired
+    private CommonOrderService commonOrderService;
+
+    public FoodFeedbackResponseDTO submitFoodFeedback(
+            FoodFeedbackRequestDTO foodFeedbackRequestDTO,
+            Integer foodId) {
+    	
+    	Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        String email = authentication.getName();
+        User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new CustomerNotFoundException("User not found with email: " + email);
+        }
+        long customerId = user.getId();
+        int orderId = foodFeedbackRequestDTO.getOrderId();
+        
+        Order order = commonOrderService.getOrderById(orderId);
+        if (order == null) {
+            throw new RuntimeException("Order not found with ID: " + orderId);
+        }
+        
+        if (order.getCustomer() != customerId) {
+            throw new RuntimeException("You can only provide feedback for your own orders");
+        }
+        
+        if (order.getOrderStatus() != OrderStatus.DELIVERED) {
+            throw new RuntimeException("You can only provide feedback for delivered orders");
+        }
+        
+        boolean foodExistsInOrder = order.getOrderItems().stream()
+                .anyMatch(orderItem -> orderItem.getFood().getId() == foodId);
+        
+        if (!foodExistsInOrder) {
+            throw new RuntimeException("Food item not found in this order");
+        }
+        
+        if (feedbackRepo.existsByOrderIdAndCustomerAndFoodId(orderId, customerId, foodId)) {
+            throw new RuntimeException("Feedback already provided for this food in this order");
+        }
+
+        Feedback feedback = new Feedback();
+        feedback.setDateOfFeedback(LocalDate.now());
+        feedback.setCustomer(customerId);
+        feedback.setOrderId(orderId);
+        
+        Food food = foodRepo.findById(foodId)
+                .orElseThrow(() -> new FoodIdNotFoundException("Food not found"));
+        feedback.setFood(food);
+        feedback.setFoodRating(foodFeedbackRequestDTO.getFoodRating());
+        feedback.setPartnerRating(null);
+        feedback.setDeliveryPartner(0); 
+        Feedback savedFeedback = feedbackRepo.save(feedback);
+        
+        Float avgRatingDouble = feedbackRepo.findAverageRatingByFoodId(foodId);
+        if (avgRatingDouble != null) {
+            float avgRating = avgRatingDouble.floatValue();
+            food.setAvgRating(avgRating);
+            foodRepo.save(food);
+        }
+
+        return convertToFoodFeedbackDTO(savedFeedback);
+    }
+
+
+    public FoodFeedbackResponseDTO convertToFoodFeedbackDTO(Feedback feedback) {
+        FoodFeedbackResponseDTO dto = modelMapper.map(feedback, FoodFeedbackResponseDTO.class);
+        if (feedback.getFood() != null) {
+            dto.setFoodId(feedback.getFood().getId());
+        } else {
+            dto.setFoodId(null);
+        }
+        if (feedback.getOrderId() != null) {
+            dto.setOrderId(feedback.getOrderId());
+        } else {
+            dto.setOrderId(null);
+        }
+        return dto;
+    }
+
+    public DeliveryPartnerFeedbackResponseDTO submitDeliveryPartnerFeedback(
+            DeliveryPartnerFeedbackRequestDTO deliveryPartnerFeedbackRequestDTO,
+            Long deliveryPartnerId) {
+    	
+    	Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        String email = authentication.getName();
+        User user = userService.getUserByEmail(email);
+        if (user == null) {
+            throw new CustomerNotFoundException("User not found with email: " + email);
+        }
+        long customerId = user.getId();
+        int orderId = deliveryPartnerFeedbackRequestDTO.getOrderId();
+        
+        Order order = commonOrderService.getOrderById(orderId);
+        if (order == null) {
+            throw new RuntimeException("Order not found with ID: " + orderId);
+        }
+        
+        if (order.getCustomer() != customerId) {
+            throw new RuntimeException("You can only provide feedback for your own orders");
+        }
+        
+        if (order.getOrderStatus() != OrderStatus.DELIVERED) {
+            throw new RuntimeException("You can only provide feedback for delivered orders");
+        }
+        
+        if (order.getDeliveryPartner() == 0 || order.getDeliveryPartner() != deliveryPartnerId) {
+            throw new RuntimeException("This delivery partner was not assigned to your order");
+        }
+        
+        if (feedbackRepo.existsByOrderIdAndCustomerAndDeliveryPartner(orderId, customerId, deliveryPartnerId)) {
+            throw new RuntimeException("Feedback already provided for this delivery partner in this order");
+        }
+
+        Feedback feedback = new Feedback();
+        feedback.setDateOfFeedback(LocalDate.now());
+        feedback.setCustomer(customerId);
+        feedback.setOrderId(orderId);
+
+        User deliveryPartner = userService.getUserById(deliveryPartnerId);
+        if (deliveryPartner == null || !"deliveryPartner".equals(deliveryPartner.getRole())) {
+            throw new PartnerIdNotFoundException("DeliveryPartner not found");
+        }
+        feedback.setDeliveryPartner(deliveryPartnerId);
+        feedback.setPartnerRating(deliveryPartnerFeedbackRequestDTO.getPartnerRating());
+        feedback.setFoodRating(null);
+        feedback.setFood(null);
+
+        Feedback savedFeedback = feedbackRepo.save(feedback);
+        return convertToDeliveryPartnerFeedbackResponseDTO(savedFeedback);
+    }
+
+
+
+
+    public DeliveryPartnerFeedbackResponseDTO convertToDeliveryPartnerFeedbackResponseDTO(Feedback feedback) {
+        DeliveryPartnerFeedbackResponseDTO dto = modelMapper.map(feedback, DeliveryPartnerFeedbackResponseDTO.class);
+        if (feedback.getDeliveryPartner() != 0) {
+            dto.setPartnerId(feedback.getDeliveryPartner());
+        } else {
+            dto.setPartnerId(null);
+        }
+        if (feedback.getOrderId() != null) {
+            dto.setOrderId(feedback.getOrderId());
+        } else {
+            dto.setOrderId(null);
+        }
+        return dto;
+    }
+
+   public List<FoodFeedbackResponseDTO> getFeedbackByFoodId(Integer foodId) {
+        List<Feedback> feedbacks = feedbackRepo.findByFoodId(foodId);
+        if (feedbacks.isEmpty()) {
+           throw new FoodIdNotFoundException("No feedback found for Food ID: " + foodId);
+       }
+        return feedbacks.stream()
+                .map(this::convertToFoodFeedbackDTO)
+                .collect(java.util.stream.Collectors.toList());
+   }
+
+ public List<DeliveryPartnerFeedbackResponseDTO> getFeedbackByDeliveryPartnerId(Long partnerId) {
+       
+       User deliveryPartner = userService.getUserById(partnerId);
+       if (deliveryPartner == null || !"deliveryPartner".equals(deliveryPartner.getRole())) {
+           throw new PartnerIdNotFoundException("Partner not found");
+       }
+     List<Feedback> feedbacks = feedbackRepo.findByDeliveryPartner(partnerId);
+      if (feedbacks.isEmpty()) {
+         throw new PartnerIdNotFoundException("No feedback found for Partner ID: " + partnerId);
+      }
+     return feedbacks.stream()
+             .map(this::convertToDeliveryPartnerFeedbackResponseDTO)
+             .collect(java.util.stream.Collectors.toList());
+ }
+ 
+ public List<Order> getCompletedOrdersForFeedback() {
+     Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+     String email = authentication.getName();
+     User user = userService.getUserByEmail(email);
+     if (user == null) {
+         throw new CustomerNotFoundException("User not found with email: " + email);
+     }
+     
+     return commonOrderService.getOrdersByCustomer(user).stream()
+             .filter(order -> order.getOrderStatus() == OrderStatus.DELIVERED)
+             .collect(java.util.stream.Collectors.toList());
+ }
+ 
+ public boolean isFoodRatingGiven(int orderId, long customerId, int foodId) {
+     return feedbackRepo.existsByOrderIdAndCustomerAndFoodId(orderId, customerId, foodId);
+ }
+ 
+ public boolean isDeliveryPartnerRatingGiven(int orderId, long customerId, long partnerId) {
+     return feedbackRepo.existsByOrderIdAndCustomerAndDeliveryPartner(orderId, customerId, partnerId);
+ }
+  }
+
+
+
+
+
+
+
+
+
+package com.cts.service;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import com.cts.dto.FoodRequestDTO;
+import com.cts.dto.FoodResponseDTO;
+import com.cts.exception.FoodAlreadyExistsException;
+import com.cts.exception.FoodNotFoundException;
+import com.cts.exception.PriceNotPositiveException;
+import com.cts.repository.CategoryRepository;
+import com.cts.repository.FoodRepository;
+
+import org.modelmapper.ModelMapper;
+import org.springframework.stereotype.Service;
+
+import com.cts.entity.Category;
+import com.cts.entity.Food;
+
+
+@Service
+public class FoodServiceImpl implements FoodService {
+
+	private FoodRepository repo;
+	private CategoryRepository categoryRepo;
+	private ModelMapper mapper;
+
+	public FoodServiceImpl(FoodRepository repo, CategoryRepository categoryRepo, ModelMapper mapper) {
+		this.repo = repo;
+		this.categoryRepo = categoryRepo;
+		this.mapper = mapper;
+	}
+
+	public FoodResponseDTO addFoodWithCategoryName(FoodRequestDTO requestFood, String categoryName) {
+		if (repo.findByName(requestFood.getName()) != null) {
+			throw new FoodAlreadyExistsException("Food already exists with name - " + requestFood.getName());
+		}
+
+		Food food = mapper.map(requestFood, Food.class);
+
+		if (categoryName != null && !categoryName.trim().isEmpty()) {
+			Category category = categoryRepo.findByName(categoryName.trim());
+			if (category == null) {
+				category = new Category();
+				category.setName(categoryName.trim());
+				category = categoryRepo.save(category);
+			}
+			food.setCategory(category);
+		}
+		food = repo.save(food);
+		return mapper.map(food, FoodResponseDTO.class);
+	}
+
+
+	public List<FoodResponseDTO> getAllFood() {
+		List<Food> list = repo.findAll();
+		if (list.isEmpty()) {
+			throw new FoodNotFoundException("No Food Found");
+		}
+		List<FoodResponseDTO> responseFoodlist = new ArrayList<>();
+
+		for (Food food : list) {
+			FoodResponseDTO res = mapper.map(food, FoodResponseDTO.class);
+			responseFoodlist.add(res);
+		}
+		return responseFoodlist;
+	}
+
+
+	public FoodResponseDTO getFoodById(int id) {
+		Food food = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+		return mapper.map(food, FoodResponseDTO.class);
+	}
+
+	public List<FoodResponseDTO> getFoodByCategory(String category) {
+		List<Food> food = repo.findByCategoryName(category);
+		if (food.isEmpty()) {
+			throw new FoodNotFoundException("No Food Found with Category - " + category);
+		}
+		List<FoodResponseDTO> responseFoodlist = new ArrayList<>();
+		for (Food f : food) {
+			FoodResponseDTO res = mapper.map(f, FoodResponseDTO.class);
+			responseFoodlist.add(res);
+		}
+		return responseFoodlist;
+	}
+
+	public FoodResponseDTO getFoodByName(String name){
+		Food food = repo.findByName(name);
+		if (food == null) {
+			throw new FoodNotFoundException("Food not found with name - " + name);
+		}
+		return mapper.map(food, FoodResponseDTO.class);
+	}
+
+	public List<FoodResponseDTO> getFoodByStatus(boolean status) {
+		List<Food> food = repo.findByStatus(status);
+		if (food.isEmpty()) {
+			throw new FoodNotFoundException("No Food Found with status - " + status);
+		}
+		List<FoodResponseDTO> responseFoodlist = new ArrayList<>();
+		for (Food f : food) {
+			FoodResponseDTO res = mapper.map(f, FoodResponseDTO.class);
+			responseFoodlist.add(res);
+		}
+		return responseFoodlist;
+	}
+	
+	public List<FoodResponseDTO> getActiveFood() {
+
+		List<Food> food = repo.findByStatus(true);
+		if (food.isEmpty()) {
+			throw new FoodNotFoundException("No Active Food Found");
+		}
+		List<FoodResponseDTO> responseFoodlist = new ArrayList<>();
+		for (Food f : food) {
+			FoodResponseDTO res = mapper.map(f, FoodResponseDTO.class);
+			responseFoodlist.add(res);
+		}
+		return responseFoodlist;
+	}
+
+	public FoodResponseDTO updateFood(int id, FoodRequestDTO requestFood) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+
+		existingFood.setName(requestFood.getName());
+		existingFood.setImg(requestFood.getImg());
+		existingFood.setPrice(requestFood.getPrice());
+		existingFood.setDescription(requestFood.getDescription());
+		existingFood.setStatus(requestFood.isStatus());
+
+		if (requestFood.getCategoryName() != null && !requestFood.getCategoryName().trim().isEmpty()) {
+			Category category = categoryRepo.findByName(requestFood.getCategoryName().trim());
+			if (category == null) {
+
+				category = new Category();
+				category.setName(requestFood.getCategoryName().trim());
+				category = categoryRepo.save(category);
+			}
+
+			existingFood.setCategory(category);
+		}
+
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+	public FoodResponseDTO updateFoodStatus(int id, boolean status) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+		existingFood.setStatus(status);
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+	public FoodResponseDTO updateFoodPrice(int id, double price) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+		if(price<=0){
+			throw new PriceNotPositiveException("Price must be greater than zero");
+		}
+		existingFood.setPrice(price);
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+
+	public FoodResponseDTO updateFoodCategory(int id, String categoryName) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+
+		if (categoryName != null && !categoryName.trim().isEmpty()) {
+			Category category = categoryRepo.findByName(categoryName.trim());
+			if (category == null) {
+				category = new Category();
+				category.setName(categoryName.trim());
+				category = categoryRepo.save(category);
+			}
+			existingFood.setCategory(category);
+		}
+
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+
+	public FoodResponseDTO updateFoodName(int id, String name) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+		existingFood.setName(name);
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+	public FoodResponseDTO updateFoodDescription(int id, String description) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+		existingFood.setDescription(description);
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+
+	public FoodResponseDTO updateFoodImage(int id, String img) {
+		Food existingFood = repo.findById(id).orElseThrow(() -> new FoodNotFoundException("Food not found with id - " + id));
+		existingFood.setImg(img);
+		existingFood = repo.save(existingFood);
+		return mapper.map(existingFood, FoodResponseDTO.class);
+	}
+
+
+
+}
+
+
+
+
+
+
+
+package com.cts.service;
+
+import com.cts.client.AuthServiceClient;
+import com.cts.dto.UserResponseDTO;
+import com.cts.model.User;
+import com.cts.model.Customer;
+import com.cts.model.DeliveryPartner;
+import com.cts.model.Admin;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.stereotype.Service;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+@Service
+public class UserService {
+    
+    @Autowired
+    private AuthServiceClient authServiceClient;
+    
+
+    public User getUserById(Long id) {
+        try {
+            ResponseEntity<UserResponseDTO> response = authServiceClient.getUserById(id);
+            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                return convertToUserModel(response.getBody());
+            }
+        } catch (Exception e) {
+            // Log the exception
+            System.err.println("Error getting user by ID: " + e.getMessage());
+        }
+        return null;
+    }
+    
+    /**
+     * Get user by email from auth service
+     */
+    public User getUserByEmail(String email) {
+        try {
+            String encodedEmail = URLEncoder.encode(email, StandardCharsets.UTF_8);
+            System.out.println("Encoded email: " + encodedEmail);
+            ResponseEntity<UserResponseDTO> response = authServiceClient.getUserByEmail(email);
+        	
+
+            if (response.getStatusCode().is2xxSuccessful() && response.getBody() != null) {
+                return convertToUserModel(response.getBody());
+            }
+        }catch (Exception e) {
+         
+            System.err.println("REAL FEIGN ERROR: " + e.getMessage());
+            throw new RuntimeException("Feign call failed", e); 
+        }
+        return null;
+    }
+    
+    public List<UserResponseDTO> getActiveCustomers() {
+        try {
+            ResponseEntity<List<UserResponseDTO>> response = authServiceClient.getActiveCustomers();
+            if (response.getStatusCode().is2xxSuccessful()) {
+                return response.getBody();
+            }
+        } catch (Exception e) {
+            System.err.println("Error getting active customers: " + e.getMessage());
+        }
+        return List.of();
+    }
+  
+    public List<UserResponseDTO> getActiveDeliveryPartners() {
+        try {
+            ResponseEntity<List<UserResponseDTO>> response = authServiceClient.getActiveDeliveryPartners();
+            if (response.getStatusCode().is2xxSuccessful()) {
+                return response.getBody();
+            }
+        } catch (Exception e) {
+            System.err.println("Error getting active delivery partners: " + e.getMessage());
+        }
+        return List.of();
+    }
+    
+    public List<UserResponseDTO> searchCustomersByName(String name) {
+        try {
+            ResponseEntity<List<UserResponseDTO>> response = authServiceClient.searchCustomersByName(name);
+            if (response.getStatusCode().is2xxSuccessful()) {
+                return response.getBody();
+            }
+        } catch (Exception e) {
+            System.err.println("Error searching customers by name: " + e.getMessage());
+        }
+        return List.of();
+    }
+    
+    public List<UserResponseDTO> searchDeliveryPartnersByName(String name) {
+        try {
+            ResponseEntity<List<UserResponseDTO>> response = authServiceClient.searchDeliveryPartnersByName(name);
+            if (response.getStatusCode().is2xxSuccessful()) {
+                return response.getBody();
+            }
+        } catch (Exception e) {
+            System.err.println("Error searching delivery partners by name: " + e.getMessage());
+        }
+        return List.of();
+    }
+ 
+    private User convertToUserModel(UserResponseDTO dto) {
+        User user;
+        
+        if ("customer".equals(dto.getRole())) {
+            user = new Customer();
+        } else if ("deliveryPartner".equals(dto.getRole())) {
+            user = new DeliveryPartner();
+        } else if ("admin".equals(dto.getRole())) {
+            user = new Admin();
+        } else {
+            user = new User();
+        }
+        
+        user.setId(dto.getId());
+        user.setEmail(dto.getEmail());
+        user.setName(dto.getName());
+        user.setPhno(dto.getPhno());
+        user.setLocation(dto.getLocation());
+        user.setRole(dto.getRole());
+        user.setAvailabilityStatus(dto.getAvailabilityStatus());
+        user.setTotalOrders(dto.getTotalOrders());
+        
+        return user;
+    }
+}
+
+
+spring.application.name=FOODSERVICEAPP
+spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver
+spring.datasource.url=jdbc:mysql://localhost:3306/fooddb?createDatabaseIfNotExist=true
+spring.datasource.username=root
+spring.datasource.password=1234
+spring.jpa.generate-ddl=true
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+
+# Server Configuration
+server.port=9092
+
+# Eureka Configuration
+eureka.instance.prefer-ip-address=true
+eureka.instance.instance-id=${spring.application.name}:${server.port}
+eureka.client.service-url.defaultZone=http://localhost:8761/eureka
+
+# Swagger/OpenAPI Configuration
+springdoc.api-docs.path=/v3/api-docs
+springdoc.swagger-ui.path=/swagger-ui.html
+springdoc.swagger-ui.enabled=true
+
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>3.5.6</version>
+		<relativePath /> <!-- lookup parent from repository -->
+	</parent>
+	<groupId>com.cts</groupId>
+	<artifactId>userserviceapp</artifactId>
+	<version>0.0.1-SNAPSHOT</version>
+	<name>userserviceapp</name>
+	<description>Demo project for Spring Boot</description>
+	<url />
+	<licenses>
+		<license />
+	</licenses>
+	<developers>
+		<developer />
+	</developers>
+	<scm>
+		<connection />
+		<developerConnection />
+		<tag />
+		<url />
+	</scm>
+	<properties>
+		<java.version>21</java.version>
+		<spring-cloud.version>2025.0.0</spring-cloud.version>
+	</properties>
+	<dependencies>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-actuator</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.cloud</groupId>
+			<artifactId>spring-cloud-starter-openfeign</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-data-jpa</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-web</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-devtools</artifactId>
+			<scope>runtime</scope>
+			<optional>true</optional>
+		</dependency>
+		<dependency>
+			<groupId>com.mysql</groupId>
+			<artifactId>mysql-connector-j</artifactId>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springdoc</groupId>
+			<artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+			<version>2.8.8</version>
+		</dependency>
+		<dependency>
+			<groupId>org.projectlombok</groupId>
+			<artifactId>lombok</artifactId>
+			<version>1.18.30</version>
+			<scope>provided</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.cloud</groupId>
+			<artifactId>spring-cloud-starter-netflix-eureka-client</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-security</artifactId>
+		</dependency>
+		<!-- JWT dependencies removed - API Gateway handles JWT validation -->
+		<!-- FoodService only reads user info from X-User-* headers -->
+		<dependency>
+			<groupId>org.modelmapper</groupId>
+			<artifactId>modelmapper</artifactId>
+			<version>3.1.1</version>
+		</dependency>
+		<dependency>
+			<groupId>org.springdoc</groupId>
+			<artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+			<version>2.8.8</version>
+		</dependency>
+	</dependencies>
+	<dependencyManagement>
+		<dependencies>
+			<dependency>
+				<groupId>org.springframework.cloud</groupId>
+				<artifactId>spring-cloud-dependencies</artifactId>
+				<version>${spring-cloud.version}</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
+		</dependencies>
+	</dependencyManagement>
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+
+</project>
+
+
+--------------------------------------------------------------------------------------------------------------------------------------------
+userservice
+
+package com.cts;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
+
+@SpringBootApplication
+@EnableDiscoveryClient
+public class UserserviceappApplication {
+
+	public static void main(String[] args) {
+		SpringApplication.run(UserserviceappApplication.class, args);
+	}
+
+}
+
+
+
+package com.cts.config;
+
+import org.modelmapper.ModelMapper;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+@Configuration
+public class ApplicationConfigs {
+
+    @Bean
+    public ModelMapper modelMapper() { return new ModelMapper(); }
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+}
+
+
+package com.cts.config;
+
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.util.Collections;
+
+
+@Component
+public class GatewayHeaderAuthenticationFilter extends OncePerRequestFilter {
+
+    private static final String HEADER_USER_EMAIL = "X-User-Email";
+    private static final String HEADER_USER_ROLE = "X-User-Role";
+    private static final String HEADER_USER_ID = "X-User-Id";
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
+            throws ServletException, IOException {
+        
+        String userEmail = request.getHeader(HEADER_USER_EMAIL);
+        String userRole = request.getHeader(HEADER_USER_ROLE);
+        String userId = request.getHeader(HEADER_USER_ID);
+
+        if (userEmail != null && userRole != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+            System.out.println("🔐 UserService: Authenticating user from Gateway/Feign headers");
+            System.out.println("   Email: " + userEmail);
+            System.out.println("   Role: " + userRole);
+            System.out.println("   UserId: " + userId);
+            System.out.println("   Request URI: " + request.getRequestURI());
+            
+        
+            UsernamePasswordAuthenticationToken authToken = new UsernamePasswordAuthenticationToken(
+                userEmail,
+                null,
+                Collections.singletonList(new SimpleGrantedAuthority("ROLE_" + userRole))
+            );
+            
+
+            authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+            
+        
+            SecurityContextHolder.getContext().setAuthentication(authToken);
+            
+            System.out.println("✅ UserService: Authentication set successfully for " + request.getRequestURI());
+        } else if (userEmail == null || userRole == null) {
+            System.out.println("⚠️ UserService: Missing X-User headers for " + request.getRequestURI());
+            System.out.println("   X-User-Email: " + userEmail);
+            System.out.println("   X-User-Role: " + userRole);
+        }
+
+
+        filterChain.doFilter(request, response);
+    }
+}
+
+
+
+
+
+
+package com.cts.config;
+
+
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import javax.crypto.SecretKey;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
+
+
+@Component
+public class JWTUtil {
+    
+    @Value("${SECRET_KEY}")
+    private String SECRET_KEY;
+
+    private static final long JWT_EXPIRATION = 1000 * 60 * 60 * 24;
+
+    private SecretKey getSigningKey() {
+        return Keys.hmacShaKeyFor(SECRET_KEY.getBytes());
+    }
+
+    public String generateToken(String email, Long userId, String role) {
+        Map<String, Object> claims = new HashMap<>();
+        claims.put("userId", userId);
+        claims.put("role", role);
+        
+        return Jwts.builder()
+                .claims(claims)
+                .subject(email)
+                .issuedAt(new Date(System.currentTimeMillis()))
+                .expiration(new Date(System.currentTimeMillis() + JWT_EXPIRATION))
+                .signWith(getSigningKey())
+                .compact();
+    }
+}
+
+
+
+
+package com.cts.config;
+
+import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.info.Info;
+import io.swagger.v3.oas.models.security.SecurityRequirement;
+import io.swagger.v3.oas.models.security.SecurityScheme;
+import io.swagger.v3.oas.models.Components;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class OpenAPIConfig {
+
+    @Bean
+    public OpenAPI customOpenAPI() {
+        return new OpenAPI()
+                .info(new Info().title("User Management API").version("1.0.0"))
+                .addSecurityItem(new SecurityRequirement().addList("bearerAuth"))
+                .components(new Components()
+                        .addSecuritySchemes("bearerAuth",
+                                new SecurityScheme()
+                                        .name("Authorization")
+                                        .type(SecurityScheme.Type.HTTP)
+                                        .scheme("bearer")
+                                        .bearerFormat("JWT")));
+    }
+}
+
+
+
+
+
+package com.cts.config;
+
+import com.cts.service.UserInfoConfigManager;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.config.annotation.authentication.builders.AuthenticationManagerBuilder;
+import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity
+public class SecurityConfig {
+
+    @Autowired
+    private UserInfoConfigManager userInfoConfigManager;
+    
+    @Autowired
+    private GatewayHeaderAuthenticationFilter gatewayHeaderAuthenticationFilter;
+
+    private static final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+
+    @Autowired
+    public void configureGlobal(AuthenticationManagerBuilder auth) throws Exception {
+        auth.userDetailsService(userInfoConfigManager).passwordEncoder(passwordEncoder);
+    }
+    
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .csrf(csrf -> csrf.disable())
+                .cors(cors -> cors.configure(http))
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(request -> request
+                        .requestMatchers(
+                                "/api/v1/users/signup/customer",
+                                "/api/v1/users/signup/partner",
+                                "/api/v1/users/login",
+                                "/v3/api-docs/**",
+                                "/swagger-ui/**",
+                                "/swagger-ui.html",
+                                "/actuator/**"
+                        ).permitAll()
+                        .anyRequest().authenticated()
+                );
+        http.addFilterBefore(gatewayHeaderAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+
+    @Bean
+    public AuthenticationManager authenticationManager(AuthenticationConfiguration auth) throws Exception {
+        return auth.getAuthenticationManager();
+    }
+}
+
+
+
+
+package com.cts.controller;
+
+import com.cts.dto.*;
+import com.cts.service.AuthServiceImpl;
+import com.cts.service.UserServiceImpl;
+
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@Tag(name="Users" ,description="User Operations")
+@RestController
+@RequestMapping("/api/v1/users")
+public class UserController {
+
+
+    private final UserServiceImpl userServiceImpl;
+    private final AuthServiceImpl authServiceImpl;
+
+    public UserController(UserServiceImpl userServiceImpl, AuthServiceImpl authServiceImpl) {
+        this.userServiceImpl = userServiceImpl;
+        this.authServiceImpl = authServiceImpl;
+    }
+
+    @Operation(summary = "Register New Customer")
+    @PostMapping("/signup/customer")
+    public ResponseEntity<RegisterResponseDTO> createCustomer(@RequestBody RegisterRequestDTO registerRequestDTO) {
+        RegisterResponseDTO responseDTO = authServiceImpl.createCustomer(registerRequestDTO);
+        return new ResponseEntity<>(responseDTO, HttpStatus.CREATED);
+    }
+
+
+    @Operation(summary = "Register New Delivery Partner")
+    @PostMapping("/signup/partner")
+    public ResponseEntity<RegisterDeliveryPartnerResponseDTO> createDeliveryPartner(@RequestBody RegisterDeliveryPartnerRequestDTO registerDeliveryPartnerDTO) {
+        RegisterDeliveryPartnerResponseDTO registerDeliveryPartnerResponseDTO = authServiceImpl.createDeliveryPartner(registerDeliveryPartnerDTO);
+        return new ResponseEntity<>(registerDeliveryPartnerResponseDTO, HttpStatus.CREATED);
+    }
+
+    @Operation(summary = "Login User")
+    @PostMapping("/login")
+    public ResponseEntity<LoginResponseDTO> loginUser(@RequestBody LoginRequestDTO loginDTO) {
+        LoginResponseDTO responseDTO = authServiceImpl.loginUser(loginDTO);
+        return new ResponseEntity<>(responseDTO, HttpStatus.OK);
+    }
+
+    @Operation(summary = "Get all the Users")
+    @GetMapping
+    public ResponseEntity<List<UserResponseDTO>> getAllUsers(@RequestParam(required = false) String usertype) {
+        List<UserResponseDTO> userResponse = userServiceImpl.findAllUsers(usertype);
+        return new ResponseEntity<>(userResponse, HttpStatus.OK);
+    }
+
+    @Operation(summary = "Get user by Id")
+    @GetMapping("/{id}")
+    public ResponseEntity<?> getUserById(@PathVariable long id) {
+        UserResponseDTO userDTO = userServiceImpl.getUserById(id);
+        if(userDTO!=null)
+            return new ResponseEntity<>(userDTO, HttpStatus.OK);
+        else
+            return new ResponseEntity<>("User not found", HttpStatus.NOT_FOUND);
+
+    }
+    
+    @Operation(summary = "Get user by Email")
+    @GetMapping("/email/{email}")
+    public ResponseEntity<?> getUserByEmail(@PathVariable String email) {
+        UserResponseDTO userDTO = userServiceImpl.getUserByEmail(email);
+        if(userDTO!=null) {
+        	System.out.println("valid candidate");
+        	return new ResponseEntity<>(userDTO, HttpStatus.OK);
+        }
+            
+        else {
+        	System.out.println("ibnvalid candidate");
+        	return new ResponseEntity<>("User not found", HttpStatus.NOT_FOUND);
+        }
+    }
+    
+    @Operation(summary = "Get Active Customers Only")
+    @GetMapping("/customers/active")
+    public ResponseEntity<List<UserResponseDTO>> getActiveCustomers() {
+        List<UserResponseDTO> customers = userServiceImpl.getActiveCustomers();
+        return new ResponseEntity<>(customers, HttpStatus.OK);
+    }
+    
+    @Operation(summary = "Get Active Delivery Partners Only")
+    @GetMapping("/deliverypartners/active")
+    public ResponseEntity<List<UserResponseDTO>> getActiveDeliveryPartners() {
+        List<UserResponseDTO> partners = userServiceImpl.getActiveDeliveryPartners();
+        return new ResponseEntity<>(partners, HttpStatus.OK);
+    }
+    
+    @Operation(summary = "Search Active Customers by Name")
+    @GetMapping("/customers/search")
+    public ResponseEntity<List<UserResponseDTO>> searchActiveCustomersByName(
+        @RequestParam String name
+    ) {
+        List<UserResponseDTO> customers = userServiceImpl.searchActiveCustomersByName(name);
+        return new ResponseEntity<>(customers, HttpStatus.OK);
+    }
+    
+    @Operation(summary = "Search Active Delivery Partners by Name")
+    @GetMapping("/deliverypartners/search")
+    public ResponseEntity<List<UserResponseDTO>> searchActiveDeliveryPartnersByName(
+        @RequestParam String name
+    ) {
+        List<UserResponseDTO> partners = userServiceImpl.searchActiveDeliveryPartnersByName(name);
+        return new ResponseEntity<>(partners, HttpStatus.OK);
+    }
+
+    @Operation(summary = "Delete user by Id")
+    @DeleteMapping("/{id}")
+    public ResponseEntity<String> deleteUser(@PathVariable long id) {
+        String deleted = userServiceImpl.deleteUser(id);
+        return new ResponseEntity<String>(deleted,HttpStatus.OK);
+    }
+    @Operation(summary = "Update the Customer")
+    @PutMapping("/customer/{id}")
+    public ResponseEntity<RegisterResponseDTO> updateCustomer(@RequestBody RegisterRequestDTO registerRequestDTO, @PathVariable long id) {
+        RegisterResponseDTO updatedCustomer = userServiceImpl.updateCustomer(registerRequestDTO, id);
+        return new ResponseEntity<>(updatedCustomer, HttpStatus.OK);
+    }
+    @Operation(summary = "Update the Delivery Partner")
+    @PutMapping("/deliverypartner/{id}")
+    public ResponseEntity<RegisterDeliveryPartnerResponseDTO> updateDeliveryPartner(@RequestBody RegisterDeliveryPartnerRequestDTO dp, @PathVariable long id) {
+        RegisterDeliveryPartnerResponseDTO updatedDP = userServiceImpl.updateDeliveryPartner(dp, id);
+        return new ResponseEntity<>(updatedDP, HttpStatus.OK);
+    }
+    
+    @Operation(summary = "Update Delivery Partner Availability Status")
+    @PatchMapping("/availability/{id}")
+    public ResponseEntity<UserResponseDTO> updateAvailabilityStatus(
+        @PathVariable long id,
+        @RequestParam Boolean available
+    ) {
+        try {
+            System.out.println("Updating availability for user ID: " + id + " to: " + available);
+            UserResponseDTO updatedUser = userServiceImpl.updateAvailabilityStatus(id, available);
+            System.out.println("Successfully updated availability");
+            return new ResponseEntity<>(updatedUser, HttpStatus.OK);
+        } catch (Exception e) {
+            System.err.println("Error updating availability: " + e.getMessage());
+            e.printStackTrace();
+            throw e;
+        }
+    }
+    
+    @Operation(summary = "Update User Account Status (Soft Delete/Restore)")
+    @PatchMapping("/status/{id}")
+    public ResponseEntity<UserResponseDTO> updateUserStatus(
+        @PathVariable long id,
+        @RequestParam boolean status
+    ) {
+        UserResponseDTO updatedUser = userServiceImpl.updateUserStatus(id, status);
+        return new ResponseEntity<>(updatedUser, HttpStatus.OK);
+    }
+}
+
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.DiscriminatorValue;
+import jakarta.persistence.Entity;
+
+@Entity
+@DiscriminatorValue(value = "admin")
+public class Admin extends User {
+
+}
+
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.DiscriminatorValue;
+import jakarta.persistence.Entity;
+
+
+@Entity
+@DiscriminatorValue(value = "customer")
+public class Customer extends User{
+	
+
+
+}
+
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.DiscriminatorValue;
+import jakarta.persistence.Entity;
+
+
+@Entity
+@DiscriminatorValue(value = "deliveryPartner")
+
+public class DeliveryPartner extends User{
+	private int rating;
+	
+	public int getRating() {
+		return rating;
+	}
+	public void setRating(int rating) {
+		this.rating = rating;
+	}
+	
+	
+
+	
+
+}
+
+
+
+
+
+package com.cts.entity;
+
+import jakarta.persistence.*;
+
+
+@Entity
+@Inheritance(strategy = InheritanceType.SINGLE_TABLE)
+@DiscriminatorColumn(name = "role")
+public class User {
+	@Id
+	@GeneratedValue(strategy = GenerationType.IDENTITY)
+	private Long id;
+	@Column(name="email" , unique = true, nullable = false)
+	private String email;
+	private String password;
+	private String name;
+	private String phno;
+	private String location;
+	private boolean status=true;
+	@Column(name = "availability_status")
+	private Boolean availabilityStatus = true; // Only for delivery partners - null for others
+	@Column(name = "role", insertable = false, updatable = false)
+	private String role;
+	@Column(columnDefinition = "int default 0")
+    private int totalOrders = 0;
+	
+	public int getTotalOrders() {
+		return totalOrders;
+	}
+	public void setTotalOrders(int totalOrders) {
+		this.totalOrders = totalOrders;
+	}
+	public Long getId() {
+		return id;
+	}
+	public void setId(Long id) {
+		this.id = id;
+	}
+	public String getEmail() {
+		return email;
+	}
+	public void setEmail(String email) {
+		this.email = email;
+	}
+	public String getPassword() {
+		return password;
+	}
+	public void setPassword(String password) {
+		this.password = password;
+	}
+	public String getName() {
+		return name;
+	}
+	public void setName(String name) {
+		this.name = name;
+	}
+	public String getPhno() {
+		return phno;
+	}
+	public void setPhno(String phno) {
+		this.phno = phno;
+	}
+	public String getLocation() {
+		return location;
+	}
+	public void setLocation(String location) {
+		this.location = location;
+	}
+	public boolean isStatus() {
+		return status;
+	}
+	public void setStatus(boolean status) {
+		this.status = status;
+	}
+	public String getRole() {
+		return role;
+	}
+	public void setRole(String role) {
+		this.role = role;
+	}
+	public Boolean getAvailabilityStatus() {
+		return availabilityStatus;
+	}
+	public void setAvailabilityStatus(Boolean availabilityStatus) {
+		this.availabilityStatus = availabilityStatus;
+	}
+	
+}
+
+
+
+
+
+package com.cts.repository;
+
+import com.cts.entity.User;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface AuthRepository extends JpaRepository<User,Long> {
+
+        User findByEmail(String email);
+
+}
+
+
+
+
+package com.cts.repository;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+import com.cts.entity.Customer;
+
+public interface CustomerRepository extends JpaRepository<Customer, Long> {
+
+	Customer findByEmail(String email);
+
+
+	
+}
+
+
+
+
+
+
+package com.cts.repository;
+
+import java.util.List;
+
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+import com.cts.entity.DeliveryPartner;
+import com.cts.entity.User;
+
+public interface DeliveryPartnerRepository extends JpaRepository<DeliveryPartner, Long> {
+
+	DeliveryPartner findByEmail(String email);
+
+}
+
+
+
+
+
+
+package com.cts.repository;
+
+import java.util.List;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import com.cts.entity.User;
+
+public interface UserRepository extends JpaRepository<User, Long> {
+
+	User findByEmail(String email);
+	
+
+
+	List<User> findByRoleAndStatusTrue(String role);
+
+	List<User> findByRoleAndStatus(String role, boolean status);
+
+	List<User> findByRoleAndStatusTrueAndNameContainingIgnoreCase(String role, String name);
+
+	@Query("SELECT u FROM User u WHERE Type(u) = DeliveryPartner")
+	List<User> findAllDeliveryPartners();
+
+	
+}
+
+
+
+
+
+package com.cts.service;
+import com.cts.config.JWTUtil;
+import com.cts.dto.*;
+import com.cts.entity.Customer;
+import com.cts.entity.DeliveryPartner;
+import com.cts.exception.InvalidCredentialsException;
+import com.cts.exception.UserAlreadyExistsException;
+import com.cts.repository.CustomerRepository;
+import com.cts.repository.DeliveryPartnerRepository;
+import com.cts.repository.UserRepository;
+import org.modelmapper.ModelMapper;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+import com.cts.entity.User;
+import com.cts.repository.AuthRepository;
+
+import java.time.LocalDateTime;
+import java.util.Arrays;
+
+/**
+ * Authentication Service - Handles user registration and login.
+ * 
+ * SINGLE RESPONSIBILITY PRINCIPLE:
+ * 
+ * RESPONSIBILITIES (What this service DOES):
+ * 1. User Registration (Customer, Delivery Partner)
+ * 2. User Login (Credential Validation)
+ * 3. JWT Token Generation (for successful login)
+ * 
+ * NOT RESPONSIBLE FOR (What this service does NOT do):
+ * - JWT Token Validation → API Gateway handles this
+ * - Authorization/Permissions → API Gateway handles this
+ * - User CRUD operations → UserService handles this
+ * - Business logic validation → API Gateway routes to appropriate services
+ * 
+ * Architecture Flow:
+ * 1. Client → POST /login → UserService
+ * 2. UserService validates credentials → Returns JWT token
+ * 3. Client → Includes JWT in Authorization header → API Gateway
+ * 4. API Gateway validates JWT → Forwards with X-User-* headers → Microservices
+ * 5. Microservices trust Gateway headers → Execute business logic
+ */
+@Service
+public class AuthServiceImpl implements AuthService {
+    private AuthRepository authRepository;
+    @Autowired
+    private UserRepository userRepo;
+    @Autowired private CustomerRepository cusRepo;
+    @Autowired private DeliveryPartnerRepository dpRepo;
+    private ModelMapper modelMapper;
+    private JWTUtil jwtUtil;
+    private AuthenticationManager authenticationManager;
+    private UserInfoConfigManager userInfoConfigManager;
+    private static final PasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+
+    public AuthServiceImpl(AuthRepository authRepository, ModelMapper modelMapper, JWTUtil jwtUtil,
+                           AuthenticationManager authenticationManager,UserInfoConfigManager userInfoConfigManager) {
+        super();
+        this.authRepository = authRepository;
+        this.modelMapper = modelMapper;
+        this.jwtUtil = jwtUtil;
+        this.authenticationManager = authenticationManager;
+        this.userInfoConfigManager = userInfoConfigManager;
+    }
+
+
+
+    public RegisterResponseDTO createCustomer(RegisterRequestDTO registerRequestDTO) {
+        if (userRepo.findByEmail(registerRequestDTO.getEmail()) != null) {
+            throw new UserAlreadyExistsException("Email already exists");
+        }
+
+        Customer newCustomer = new Customer();
+        newCustomer.setEmail(registerRequestDTO.getEmail());
+        newCustomer.setPassword(passwordEncoder.encode(registerRequestDTO.getPassword())); // hash password
+        newCustomer.setName(registerRequestDTO.getName());
+        newCustomer.setPhno(registerRequestDTO.getPhno());
+        newCustomer.setLocation(registerRequestDTO.getLocation());
+        newCustomer.setStatus(true);
+
+        Customer savedCustomer = cusRepo.save(newCustomer);
+
+        RegisterResponseDTO responseDTO = new RegisterResponseDTO();
+        responseDTO.setEmail(savedCustomer.getEmail());
+        responseDTO.setName(savedCustomer.getName());
+        responseDTO.setPhno(savedCustomer.getPhno());
+        responseDTO.setLocation(savedCustomer.getLocation());
+        return responseDTO;
+    }
+
+    public RegisterDeliveryPartnerResponseDTO createDeliveryPartner(RegisterDeliveryPartnerRequestDTO registerDeliveryPartnerDTO) {
+        if (userRepo.findByEmail(registerDeliveryPartnerDTO.getEmail()) != null) {
+            throw new UserAlreadyExistsException("Email already exists");
+        }
+
+        DeliveryPartner newDeliveryPartner = new DeliveryPartner();
+        newDeliveryPartner.setEmail(registerDeliveryPartnerDTO.getEmail());
+        newDeliveryPartner.setPassword(passwordEncoder.encode(registerDeliveryPartnerDTO.getPassword())); // hash password
+        newDeliveryPartner.setName(registerDeliveryPartnerDTO.getName());
+        newDeliveryPartner.setPhno(registerDeliveryPartnerDTO.getPhno());
+        newDeliveryPartner.setLocation(registerDeliveryPartnerDTO.getLocation());
+        newDeliveryPartner.setStatus(true);
+
+        DeliveryPartner savedDeliveryPartner = dpRepo.save(newDeliveryPartner);
+
+        RegisterDeliveryPartnerResponseDTO responseDTO = new RegisterDeliveryPartnerResponseDTO();
+        responseDTO.setEmail(savedDeliveryPartner.getEmail());
+        responseDTO.setName(savedDeliveryPartner.getName());
+        responseDTO.setPhno(savedDeliveryPartner.getPhno());
+        responseDTO.setLocation(savedDeliveryPartner.getLocation());
+        return responseDTO;
+    }
+
+
+    public LoginResponseDTO loginUser(LoginRequestDTO loginDTO) {
+        try {
+            authenticationManager.authenticate(
+                    new UsernamePasswordAuthenticationToken(loginDTO.getEmail(), loginDTO.getPassword()));
+        } catch (Exception ex) {
+            throw new InvalidCredentialsException("Invalid email or password");
+        }
+
+        User existingUser = userRepo.findByEmail(loginDTO.getEmail());
+        if (existingUser == null) {
+            throw new InvalidCredentialsException("Invalid email or password");
+        }
+
+        // Convert role to proper format for JWT
+        // Database: "customer", "deliveryPartner", "admin"
+        // JWT needs: "CUSTOMER", "DELIVERY_PARTNER", "ADMIN"
+        String role = existingUser.getRole();
+        String normalizedRole = role
+            .replaceAll("([a-z])([A-Z])", "$1_$2")  // camelCase to snake_case
+            .toUpperCase();  // Convert to uppercase
+
+        String token = jwtUtil.generateToken(
+            existingUser.getEmail(), 
+            existingUser.getId(), 
+            normalizedRole
+        );
+
+        LoginResponseDTO responseDTO = new LoginResponseDTO();
+        responseDTO.setId(existingUser.getId());
+        responseDTO.setEmail(existingUser.getEmail());
+        responseDTO.setName(existingUser.getName());
+        responseDTO.setRole(existingUser.getRole());
+        responseDTO.setAccessToken(token);
+        return responseDTO;
+    }
+
+}
+
+
+
+
+
+package com.cts.service;
+
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
+import org.springframework.stereotype.Service;
+
+import com.cts.entity.User;
+import com.cts.repository.AuthRepository;
+
+@Service
+public class UserInfoConfigManager implements UserDetailsService {
+
+    private final AuthRepository authRepository;
+
+    public UserInfoConfigManager(AuthRepository authRepository) {
+        this.authRepository = authRepository;
+    }
+
+    @Override
+    public UserDetails loadUserByUsername(String email) throws UsernameNotFoundException {
+        User user = authRepository.findByEmail(email);
+        if (user == null) {
+            throw new UsernameNotFoundException("User not found with email: " + email);
+        }
+
+
+        String dbRole = user.getRole();
+        String normalizedRole;
+
+        if (dbRole == null) {
+            normalizedRole = "USER";
+        } else if (dbRole.equalsIgnoreCase("deliveryPartner")) {
+            normalizedRole = "DELIVERY_PARTNER";
+        } else if (dbRole.equalsIgnoreCase("customer")) {
+            normalizedRole = "CUSTOMER";
+        } else {
+            normalizedRole = dbRole.toUpperCase();
+        }
+
+        String authority = "ROLE_" + normalizedRole;
+
+        return org.springframework.security.core.userdetails.User.builder()
+                .username(user.getEmail())
+                .password(user.getPassword())
+                .authorities(authority)
+                .build();
+    }
+}
+
+
+
+
+package com.cts.service;
+
+import java.util.Arrays;
+import java.util.List;
+
+import com.cts.config.JWTUtil;
+import com.cts.dto.*;
+import com.cts.entity.Customer;
+import com.cts.entity.DeliveryPartner;
+import com.cts.repository.AuthRepository;
+import org.modelmapper.ModelMapper;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+import com.cts.entity.User;
+import com.cts.exception.UserNotFoundException;
+import com.cts.repository.CustomerRepository;
+import com.cts.repository.DeliveryPartnerRepository;
+import com.cts.repository.UserRepository;
+
+@Service
+public class UserServiceImpl implements UserService {
+
+	@Autowired private UserRepository userRepo;
+	@Autowired private CustomerRepository cusRepo;
+	@Autowired private DeliveryPartnerRepository dpRepo;
+
+	private final AuthRepository authRepository;
+	private final ModelMapper modelMapper;
+	private final JWTUtil jwtUtil;
+	private final AuthenticationManager authenticationManager;
+	private final UserInfoConfigManager userInfoConfigManager;
+	private final PasswordEncoder passwordEncoder;
+
+	public UserServiceImpl(AuthRepository authRepository, ModelMapper modelMapper, JWTUtil jwtUtil,
+						   AuthenticationManager authenticationManager,
+						   UserInfoConfigManager userInfoConfigManager,
+						   PasswordEncoder passwordEncoder) {
+		this.authRepository = authRepository;
+		this.modelMapper = modelMapper;
+		this.jwtUtil = jwtUtil;
+		this.authenticationManager = authenticationManager;
+		this.userInfoConfigManager = userInfoConfigManager;
+		this.passwordEncoder = passwordEncoder;
+	}
+
+
+	public List<UserResponseDTO> findAllUsers(String usertype) {
+		if (usertype.equalsIgnoreCase("customer")) {
+			List<User> customers = userRepo.findByRoleAndStatusTrue("customer");
+			return Arrays.asList(modelMapper.map(customers, UserResponseDTO[].class));
+		} else {
+			List<User> deliveryPartners = userRepo.findByRoleAndStatusTrue("deliveryPartner");
+			return Arrays.asList(modelMapper.map(deliveryPartners, UserResponseDTO[].class));
+		}
+	}
+
+	public List<User> findAllDeliveryPartners() {
+		return userRepo.findAllDeliveryPartners();
+	}
+
+	public UserResponseDTO getUserById(long id) {
+		User existingUser = userRepo.findById(id).orElseThrow(()-> new UserNotFoundException("User not found with id "+ id));
+		return modelMapper.map(existingUser, UserResponseDTO.class);
+	}
+
+	public UserResponseDTO getUserByEmail(String email) {
+		User existingUser = userRepo.findByEmail(email);
+		if (existingUser == null) {
+			throw new UserNotFoundException("User not found with email: " + email);
+		}
+		return modelMapper.map(existingUser, UserResponseDTO.class);
+	}
+
+	public String deleteUser(long id) {
+		User user = userRepo.findById(id).orElse(null);
+		if (user != null) {
+			user.setStatus(false);
+			userRepo.save(user);
+			return "Succesfully deleted user with " + id;
+		} else {
+			return " User Not Found";
+		}
+	}
+
+
+	public RegisterResponseDTO updateCustomer(RegisterRequestDTO registerRequestDTO, long id) {
+		User existingUser = userRepo.findById(id).orElse(null);
+		if (existingUser == null) {
+			throw new UserNotFoundException("Customer not found with email: " + id);
+		}
+		if (registerRequestDTO.getName() != null && !registerRequestDTO.getName().isEmpty()) {
+			existingUser.setName(registerRequestDTO.getName());
+		}
+		if (registerRequestDTO.getEmail() != null && !registerRequestDTO.getEmail().isEmpty()) {
+			existingUser.setEmail(registerRequestDTO.getEmail());
+		}
+		if (registerRequestDTO.getPassword() != null && !registerRequestDTO.getPassword().isEmpty()) {
+			existingUser.setPassword(passwordEncoder.encode(registerRequestDTO.getPassword()));
+		}
+		Customer updatedCustomer = cusRepo.save((Customer) existingUser);
+		return modelMapper.map(updatedCustomer, RegisterResponseDTO.class);
+	}
+
+
+
+	public RegisterDeliveryPartnerResponseDTO updateDeliveryPartner(RegisterDeliveryPartnerRequestDTO registerDeliveryPartnerDTO, long id) {
+		User existingUser = userRepo.findById(id).orElse(null);
+		if (existingUser == null) {
+			throw new UserNotFoundException("Delivery Partner not found with email: " + id);
+		}
+		if (registerDeliveryPartnerDTO.getName() != null && !registerDeliveryPartnerDTO.getName().isEmpty()) {
+			existingUser.setName(registerDeliveryPartnerDTO.getName());
+		}
+		if (registerDeliveryPartnerDTO.getEmail() != null && !registerDeliveryPartnerDTO.getEmail().isEmpty()) {
+			existingUser.setEmail(registerDeliveryPartnerDTO.getEmail());
+		}
+		if (registerDeliveryPartnerDTO.getPassword() != null && !registerDeliveryPartnerDTO.getPassword().isEmpty()) {
+			existingUser.setPassword(passwordEncoder.encode(registerDeliveryPartnerDTO.getPassword()));
+		}
+		DeliveryPartner updatedDeliveryPartner = dpRepo.save((DeliveryPartner) existingUser);
+		return modelMapper.map(updatedDeliveryPartner, RegisterDeliveryPartnerResponseDTO.class);
+	}
+	
+	public UserResponseDTO updateAvailabilityStatus(long id, Boolean available) {
+		User user = userRepo.findById(id)
+			.orElseThrow(() -> new UserNotFoundException("User not found with id: " + id));
+		
+		// Check if user is a delivery partner
+		if (!(user instanceof DeliveryPartner)) {
+			throw new IllegalArgumentException("Only delivery partners can have availability status");
+		}
+		
+		user.setAvailabilityStatus(available);
+		User updatedUser = userRepo.save(user);
+		return modelMapper.map(updatedUser, UserResponseDTO.class);
+	}
+	
+	public List<UserResponseDTO> getActiveCustomers() {
+		List<User> customers = userRepo.findByRoleAndStatus("customer", true);
+		return Arrays.asList(modelMapper.map(customers, UserResponseDTO[].class));
+	}
+	
+	public List<UserResponseDTO> getActiveDeliveryPartners() {
+		List<User> partners = userRepo.findByRoleAndStatus("deliveryPartner", true);
+		return Arrays.asList(modelMapper.map(partners, UserResponseDTO[].class));
+	}
+	
+	public List<UserResponseDTO> searchActiveCustomersByName(String name) {
+		List<User> customers = userRepo.findByRoleAndStatusTrueAndNameContainingIgnoreCase("customer", name);
+		return Arrays.asList(modelMapper.map(customers, UserResponseDTO[].class));
+	}
+	
+	public List<UserResponseDTO> searchActiveDeliveryPartnersByName(String name) {
+
+		List<User> partners = userRepo.findByRoleAndStatusTrueAndNameContainingIgnoreCase("deliveryPartner", name);
+		return Arrays.asList(modelMapper.map(partners, UserResponseDTO[].class));
+	}
+	
+	public UserResponseDTO updateUserStatus(long id, boolean status) {
+		User user = userRepo.findById(id)
+			.orElseThrow(() -> new UserNotFoundException("User not found with id: " + id));
+		user.setStatus(status);
+		User updatedUser = userRepo.save(user);
+		return modelMapper.map(updatedUser, UserResponseDTO.class);
+	}
+}
+
+
+
+
+spring.application.name=USERSERVICEAPP
+spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver
+spring.datasource.url=jdbc:mysql://localhost:3306/authdb?createDatabaseIfNotExist=true
+spring.datasource.username=root
+spring.datasource.password=1234
+spring.jpa.generate-ddl=true
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+
+# JWT Secret (must match API Gateway)
+SECRET_KEY=5367566B59703373367639792F423F4528482B4D6251655468576D5A71347437
+
+# Server Configuration
+server.port=9091
+
+# Eureka Configuration
+eureka.instance.prefer-ip-address=true
+eureka.client.service-url.defaultZone=http://localhost:8761/eureka
+eureka.instance.instance-id=${spring.application.name}:${server.port}
+
+# OpenAPI/Swagger Configuration
+springdoc.api-docs.path=/v3/api-docs
+springdoc.swagger-ui.path=/swagger-ui.html
+
+
+
+
+
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+	<modelVersion>4.0.0</modelVersion>
+	<parent>
+		<groupId>org.springframework.boot</groupId>
+		<artifactId>spring-boot-starter-parent</artifactId>
+		<version>3.5.6</version>
+		<relativePath/> <!-- lookup parent from repository -->
+	</parent>
+	<groupId>com.cts</groupId>
+	<artifactId>userserviceapp</artifactId>
+	<version>0.0.1-SNAPSHOT</version>
+	<name>userserviceapp</name>
+	<description>Demo project for Spring Boot</description>
+	<url/>
+	<licenses>
+		<license/>
+	</licenses>
+	<developers>
+		<developer/>
+	</developers>
+	<scm>
+		<connection/>
+		<developerConnection/>
+		<tag/>
+		<url/>
+	</scm>
+	<properties>
+		<java.version>21</java.version>
+		<spring-cloud.version>2025.0.0</spring-cloud.version>
+	</properties>
+	<dependencies>
+
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-actuator</artifactId>
+		</dependency>
+
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-data-jpa</artifactId>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-web</artifactId>
+		</dependency>
+
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-devtools</artifactId>
+			<scope>runtime</scope>
+			<optional>true</optional>
+		</dependency>
+		<dependency>
+			<groupId>com.mysql</groupId>
+			<artifactId>mysql-connector-j</artifactId>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-test</artifactId>
+			<scope>test</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.springdoc</groupId>
+			<artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+			<version>2.8.8</version>
+		</dependency>
+		<dependency>
+			<groupId>org.projectlombok</groupId>
+			<artifactId>lombok</artifactId>
+			<version>1.18.30</version>
+			<scope>provided</scope>
+		</dependency>
+		
+		<dependency>
+			<groupId>org.springframework.boot</groupId>
+			<artifactId>spring-boot-starter-security</artifactId>
+		</dependency>
+		
+		<!-- JWT Dependencies - ONLY for TOKEN GENERATION during login/signup -->
+		<!-- JWT VALIDATION is handled by API Gateway, NOT this service -->
+		<!-- This service trusts API Gateway's X-User-* headers for authentication -->
+		<dependency>
+			<groupId>io.jsonwebtoken</groupId>
+			<artifactId>jjwt-api</artifactId>
+			<version>0.12.5</version>
+		</dependency>
+		<dependency>
+			<groupId>io.jsonwebtoken</groupId>
+			<artifactId>jjwt-impl</artifactId>
+			<version>0.12.5</version>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>io.jsonwebtoken</groupId>
+			<artifactId>jjwt-jackson</artifactId>
+			<version>0.12.5</version>
+			<scope>runtime</scope>
+		</dependency>
+		<dependency>
+			<groupId>org.modelmapper</groupId>
+			<artifactId>modelmapper</artifactId>
+			<version>3.1.1</version>
+		</dependency>
+		
+				<dependency>
+			<groupId>org.springframework.cloud</groupId>
+			<artifactId>spring-cloud-starter-netflix-eureka-client</artifactId>
+		</dependency>
+	</dependencies>
+<dependencyManagement>
+		<dependencies>
+			<dependency>
+				<groupId>org.springframework.cloud</groupId>
+				<artifactId>spring-cloud-dependencies</artifactId>
+				<version>${spring-cloud.version}</version>
+				<type>pom</type>
+				<scope>import</scope>
+			</dependency>
+		</dependencies>
+	</dependencyManagement>
+
+	<build>
+		<plugins>
+			<plugin>
+				<groupId>org.springframework.boot</groupId>
+				<artifactId>spring-boot-maven-plugin</artifactId>
+			</plugin>
+		</plugins>
+	</build>
+
+</project>
+
+
+
+
+
+
+
+
